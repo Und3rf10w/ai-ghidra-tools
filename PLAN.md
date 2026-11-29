@@ -9,7 +9,7 @@ Upgrade `./ai-ghidra-tools` from a legacy stdio MCP server (18 verbose tools) to
   - Implement strict `2026-07-28` request envelope validation (`_meta` protocolVersion/clientCapabilities), `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-{Name}` (with `=?base64?...?=` decoding), error codes (`-32020`/`-32021`/`-32022`), opaque pagination cursors, and HMAC-SHA256 MRTR `requestState`.
   - Build (`py_compile`) & unit test Stage 1 (`tests/test_stage1_protocol.py`), then commit.
 
-- [ ] **Stage 2: OAuth 2.1 Authorization & MCP Server Card (`SEP-2127`)**
+- [x] **Stage 2: OAuth 2.1 Authorization & MCP Server Card (`SEP-2127`)**
   - Add `auth.py` (OAuth 2.1 Resource Server, RFC 9728 Protected Resource Metadata, RFC 8707 audience binding, `401`/`403 insufficient_scope` `WWW-Authenticate` challenges, scope hierarchy, `Origin` DNS-rebinding protection, optional dev RFC 8414 AS metadata advertising PKCE S256, CIMD, `client_credentials`, and `id-jag`).
   - Add `server_card.py` (`GET /mcp/server-card` with `application/mcp-server-card+json`, ETag/`304`, required CORS, Draft 2020-12 schema compliance, and `GET /.well-known/ai-catalog.json`).
   - Build (`py_compile`) & unit test Stage 2 (`tests/test_stage2_auth_card.py`), then commit.
