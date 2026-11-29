@@ -1,729 +1,706 @@
 #!/usr/bin/env python3
 """
-Ghidra MCP Server - Model Context Protocol server for Ghidra integration.
+Ghidra MCP Server — Model Context Protocol 2026-07-28 (Streamable HTTP).
 
-This server provides tools for binary analysis, decompilation, and
-reverse engineering through Ghidra's headless analyzer.
+Full implementation of:
+- Stateless Streamable HTTP transport (POST-only /mcp, Origin validation,
+  MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Param-{Name}, request-scoped
+  SSE with cancellation on disconnect)
+- Core 2026-07-28 primitives: server/discover, CacheableResult (ttlMs + cacheScope),
+  polymorphic resultType & MRTR (input_required + HMAC requestState),
+  subscriptions/listen, tools, resources, resource templates, prompts, completions
+- Official MCP Extensions:
+  - MCP Apps (io.modelcontextprotocol/ui, 2026-01-26)
+  - MCP Tasks (io.modelcontextprotocol/tasks, SEP-2663)
+  - MCP Skills (io.modelcontextprotocol/skills, SEP-2640)
+  - MCP Events (io.modelcontextprotocol/events, SEP-3415)
+  - MCP Server Card (SEP-2127: GET /mcp/server-card + /.well-known/ai-catalog.json)
+  - OAuth 2.1 Resource Server (RFC 9728, RFC 8707, step-up scopes,
+    io.modelcontextprotocol/oauth-client-credentials,
+    io.modelcontextprotocol/enterprise-managed-authorization)
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import json
-from typing import Any, Dict, List, Optional
+import sys
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Dict, Optional
 
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+# Ensure sibling modules resolve when executed directly as `python server.py`
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
 
-from ghidra_bridge import GhidraBridge, GhidraError
+import httpx
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from auth import (
+    AuthChallengeError,
+    OAuthResourceServer,
+    required_scopes_for_request,
+    validate_origin,
+)
+from config import (
+    EXT_ENTERPRISE_AUTH,
+    EXT_EVENTS,
+    EXT_OAUTH_CLIENT_CREDENTIALS,
+    EXT_SKILLS,
+    EXT_TASKS,
+    EXT_UI,
+    PROTOCOL_VERSION,
+    SERVER_NAME,
+    SERVER_VERSION,
+    SUPPORTED_VERSIONS,
+    ServerConfig,
+)
+from events import EventBus
+from ghidra_bridge import GhidraBridge
+from protocol import (
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
+    MCPProtocolError,
+    RequestContext,
+    complete_result,
+    jsonrpc_notification,
+    jsonrpc_success,
+    paginate_items,
+    server_info_dict,
+    validate_request_envelope,
+)
+from resources import ResourceAndPromptService
+from server_card import (
+    AI_CATALOG_MEDIA_TYPE,
+    SERVER_CARD_CORS_HEADERS,
+    SERVER_CARD_MEDIA_TYPE,
+    build_ai_catalog,
+    serialize_server_card,
+)
+from skills import SkillRegistry
+from subscriptions import SubscriptionHub
+from tasks import TaskManager
+from tools import ToolService
 
 
-# Initialize MCP server
-server = Server("ghidra-mcp")
-
-# Initialize Ghidra bridge (lazy initialization)
-_bridge: Optional[GhidraBridge] = None
-
-
-def get_bridge() -> GhidraBridge:
-    """Get or create the Ghidra bridge instance."""
-    global _bridge
-    if _bridge is None:
-        _bridge = GhidraBridge()
-    return _bridge
+SERVER_INSTRUCTIONS = (
+    "Ghidra Reverse Engineering MCP Server (2026-07-28). "
+    "Start with `analyze_binary` (or `inspect_program(view='projects')` / `ghidra://projects`) "
+    "to obtain a stateless `program_id` ('<project>/<program>'). "
+    "Use `inspect_program` for paginated catalogs, `inspect_code` for decompilation/disassembly/CFG, "
+    "`trace_references` for xrefs/call graphs, `search_binary` for paginated strings/bytes/data, "
+    "`annotate_program` for batched renames/comments/signatures, `emulate_function` for P-code emulation, "
+    "and `patch_bytes` for destructive patches. Load `skills/list` for RE playbooks."
+)
 
 
-# Tool definitions
-TOOLS = [
-    Tool(
-        name="analyze_binary",
-        description="Import and analyze a binary file with Ghidra. Returns program metadata including architecture, entry point, and function count. This must be called before other operations on a new binary.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "binary_path": {
-                    "type": "string",
-                    "description": "Absolute or relative path to the binary file to analyze"
-                },
-                "project_name": {
-                    "type": "string",
-                    "description": "Optional name for the Ghidra project. If not provided, a name is generated from the binary hash."
-                },
-                "timeout": {
-                    "type": "integer",
-                    "description": "Maximum analysis time in seconds (default: 600)",
-                    "default": 600
-                },
-                "force": {
-                    "type": "boolean",
-                    "description": "If true, re-import and re-analyze even if a cached project exists (default: false)",
-                    "default": False
-                },
-                "analysis_mode": {
-                    "type": "string",
-                    "enum": ["default", "minimal"],
-                    "description": "Analysis mode: 'default' runs all analyzers, 'minimal' skips heavy analyzers for faster import of large binaries",
-                    "default": "default"
-                }
+class GhidraMCPServer:
+    """Stateless MCP 2026-07-28 application container."""
+
+    def __init__(
+        self,
+        config: Optional[ServerConfig] = None,
+        *,
+        bridge: Optional[GhidraBridge] = None,
+        webhook_transport: Optional[httpx.AsyncBaseTransport] = None,
+        stream_max_duration_s: Optional[float] = None,
+    ):
+        self.config = config or ServerConfig.from_env()
+        self._bridge: Optional[GhidraBridge] = bridge
+        self._stream_max_duration_s = stream_max_duration_s
+
+        self.auth = OAuthResourceServer(self.config)
+        self.subscriptions = SubscriptionHub(self.config)
+        self.events = EventBus(self.config, webhook_transport=webhook_transport)
+        self.skills = SkillRegistry(self.config)
+        self.tasks = TaskManager(self.config)
+        self.tasks.set_notify_callback(self._on_task_update)
+
+        self.tools = ToolService(
+            self.config,
+            self.get_bridge,
+            self.tasks,
+            self.events,
+            self.subscriptions,
+        )
+        self.resources = ResourceAndPromptService(
+            self.config,
+            self.get_bridge,
+            self.skills,
+        )
+        self.server_info = server_info_dict(website_url=self.config.website_url)
+
+    def get_bridge(self) -> GhidraBridge:
+        if self._bridge is None:
+            self._bridge = GhidraBridge(
+                ghidra_install=self.config.ghidra_install,
+                workspace=self.config.ghidra_workspace,
+                require_install=False,
+            )
+        return self._bridge
+
+    async def _on_task_update(self, detailed_task: Dict[str, Any]) -> None:
+        await self.subscriptions.notify_task_status(detailed_task)
+        await self.events.emit(
+            "ghidra.task.changed",
+            {
+                "taskId": detailed_task.get("taskId", ""),
+                "status": detailed_task.get("status", ""),
+                "statusMessage": detailed_task.get("statusMessage", ""),
             },
-            "required": ["binary_path"]
+        )
+
+    def build_capabilities(self) -> Dict[str, Any]:
+        extensions: Dict[str, Any] = {
+            EXT_UI: {},
+            EXT_TASKS: {},
+            EXT_SKILLS: {"directoryRead": True},
+            EXT_EVENTS: {"listChanged": True},
         }
-    ),
-    Tool(
-        name="list_functions",
-        description="List functions in an analyzed binary with pagination. Returns function names, addresses, sizes, and signatures. Use limit/offset for large binaries.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project (from analyze_binary result)"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project (usually the binary filename)"
-                },
-                "filter": {
-                    "type": "string",
-                    "description": "Optional regex pattern to filter function names"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of functions to return (default: 100)",
-                    "default": 100
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "Number of functions to skip for pagination (default: 0)",
-                    "default": 0
-                }
+        if self.config.auth_mode == "bearer" or self.config.enable_dev_oauth_metadata:
+            extensions[EXT_OAUTH_CLIENT_CREDENTIALS] = {}
+            extensions[EXT_ENTERPRISE_AUTH] = {}
+
+        return {
+            "tools": {"listChanged": True},
+            "resources": {"subscribe": True, "listChanged": True},
+            "prompts": {"listChanged": True},
+            "completions": {},
+            "logging": {},
+            "extensions": extensions,
+        }
+
+    def handle_discover(self) -> Dict[str, Any]:
+        return complete_result(
+            {
+                "supportedVersions": list(SUPPORTED_VERSIONS),
+                "capabilities": self.build_capabilities(),
+                "instructions": SERVER_INSTRUCTIONS,
             },
-            "required": ["project_name", "program_name"]
+            server_info=self.server_info,
+            ttl_ms=self.config.discover_ttl_ms,
+            cache_scope="public",
+        )
+
+    # ------------------------------------------------------------------
+    # JSON-RPC Method Dispatch
+    # ------------------------------------------------------------------
+
+    async def dispatch_rpc(
+        self,
+        ctx: RequestContext,
+        *,
+        emit_progress: Optional[Callable[[float, Optional[float], str], Any]] = None,
+        emit_log: Optional[Callable[[str, str, Any], Any]] = None,
+    ) -> Dict[str, Any]:
+        method = ctx.method
+
+        if method == "server/discover":
+            return self.handle_discover()
+
+        if method == "tools/list":
+            tools = self.tools.list_tools()
+            page, next_cursor = paginate_items(tools, ctx.params.get("cursor"), page_size=50)
+            payload: Dict[str, Any] = {"tools": page}
+            if next_cursor is not None:
+                payload["nextCursor"] = next_cursor
+            return complete_result(
+                payload,
+                server_info=self.server_info,
+                ttl_ms=300_000,
+                cache_scope="public",
+            )
+
+        if method == "tools/call":
+            return await self.tools.call_tool(
+                ctx,
+                self.server_info,
+                emit_progress=emit_progress,
+                emit_log=emit_log,
+            )
+
+        if method == "resources/list":
+            return self.resources.handle_resources_list(ctx, self.server_info)
+
+        if method == "resources/templates/list":
+            return self.resources.handle_resource_templates_list(ctx, self.server_info)
+
+        if method == "resources/read":
+            return await self.resources.handle_resources_read(ctx, self.server_info)
+
+        if method == "resources/directory/read":
+            return self.skills.handle_directory_read(ctx, self.server_info)
+
+        if method == "prompts/list":
+            return self.resources.handle_prompts_list(ctx, self.server_info)
+
+        if method == "prompts/get":
+            return self.resources.handle_prompts_get(ctx, self.server_info)
+
+        if method == "completion/complete":
+            return self.resources.handle_complete(ctx, self.server_info)
+
+        # Tasks extension (io.modelcontextprotocol/tasks, SEP-2663)
+        if method == "tasks/get":
+            return await self.tasks.handle_get(ctx, self.server_info)
+        if method == "tasks/update":
+            return await self.tasks.handle_update(ctx, self.server_info)
+        if method == "tasks/cancel":
+            return await self.tasks.handle_cancel(ctx, self.server_info)
+
+        # Skills extension (io.modelcontextprotocol/skills, SEP-2640)
+        if method == "skills/list":
+            return self.skills.handle_list(ctx, self.server_info)
+        if method == "skills/get":
+            return self.skills.handle_get(ctx, self.server_info)
+
+        # Events extension (io.modelcontextprotocol/events, SEP-3415)
+        if method == "events/list":
+            return self.events.handle_list(ctx, self.server_info)
+        if method == "events/poll":
+            return self.events.handle_poll(ctx, self.server_info)
+        if method == "events/subscribe":
+            return await self.events.handle_subscribe(ctx, self.server_info)
+        if method == "events/unsubscribe":
+            return self.events.handle_unsubscribe(ctx, self.server_info)
+
+        raise MCPProtocolError(
+            METHOD_NOT_FOUND,
+            f"Method not found: '{method}'",
+            http_status=404,
+        )
+
+    # ------------------------------------------------------------------
+    # Starlette HTTP Handlers
+    # ------------------------------------------------------------------
+
+    def create_asgi_app(self) -> Starlette:
+        mcp_path = (
+            self.config.mcp_path
+            if self.config.mcp_path.startswith("/")
+            else f"/{self.config.mcp_path}"
+        )
+        card_path = f"{mcp_path}/server-card"
+        prm_subpath = f"/.well-known/oauth-protected-resource/{mcp_path.lstrip('/')}"
+
+        routes = [
+            Route(mcp_path, self._http_mcp_endpoint, methods=["POST", "GET", "DELETE"]),
+            Route(card_path, self._http_server_card, methods=["GET", "OPTIONS"]),
+            Route("/.well-known/ai-catalog.json", self._http_ai_catalog, methods=["GET"]),
+            Route(prm_subpath, self._http_protected_resource_metadata, methods=["GET"]),
+            Route(
+                "/.well-known/oauth-protected-resource",
+                self._http_protected_resource_metadata,
+                methods=["GET"],
+            ),
+            Route("/health", self._http_health, methods=["GET"]),
+        ]
+
+        if self.config.enable_dev_oauth_metadata:
+            routes.append(
+                Route(
+                    "/.well-known/oauth-authorization-server",
+                    self._http_dev_as_metadata,
+                    methods=["GET"],
+                )
+            )
+
+        @asynccontextmanager
+        async def _lifespan(_app: Starlette):
+            try:
+                yield
+            finally:
+                await self.tasks.shutdown()
+
+        return Starlette(routes=routes, lifespan=_lifespan)
+
+    @staticmethod
+    def _request_base_url(request: Request) -> str:
+        return f"{request.url.scheme}://{request.url.netloc}"
+
+    async def _http_health(self, request: Request) -> Response:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "server": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "protocolVersion": PROTOCOL_VERSION,
+            }
+        )
+
+    async def _http_server_card(self, request: Request) -> Response:
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=SERVER_CARD_CORS_HEADERS)
+
+        body, etag = serialize_server_card(
+            self.config, request_base_url=self._request_base_url(request)
+        )
+        headers = {
+            **SERVER_CARD_CORS_HEADERS,
+            "ETag": etag,
+            "Cache-Control": "public, max-age=3600",
         }
-    ),
-    Tool(
-        name="decompile_function",
-        description="Decompile a function to C pseudocode. Returns the decompiled C code, function signature, and local variables.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "function": {
-                    "type": "string",
-                    "description": "Function name or address (e.g., 'main' or '0x401000')"
-                }
+        if_none_match = request.headers.get("if-none-match")
+        if if_none_match and if_none_match.strip() == etag:
+            return Response(status_code=304, headers=headers)
+
+        return Response(
+            content=body,
+            status_code=200,
+            media_type=SERVER_CARD_MEDIA_TYPE,
+            headers=headers,
+        )
+
+    async def _http_ai_catalog(self, request: Request) -> Response:
+        catalog = build_ai_catalog(
+            self.config, request_base_url=self._request_base_url(request)
+        )
+        return Response(
+            content=json.dumps(catalog, separators=(",", ":")).encode("utf-8"),
+            status_code=200,
+            media_type=AI_CATALOG_MEDIA_TYPE,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "public, max-age=3600",
             },
-            "required": ["project_name", "program_name", "function"]
-        }
-    ),
-    Tool(
-        name="search_strings",
-        description="Find strings in an analyzed binary. Returns strings with their addresses and references.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "min_length": {
-                    "type": "integer",
-                    "description": "Minimum string length (default: 4)",
-                    "default": 4
-                },
-                "pattern": {
-                    "type": "string",
-                    "description": "Optional regex pattern to filter strings"
-                }
+        )
+
+    async def _http_protected_resource_metadata(self, request: Request) -> Response:
+        metadata = self.auth.protected_resource_metadata(
+            request_base_url=self._request_base_url(request)
+        )
+        return JSONResponse(
+            metadata,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "public, max-age=300",
             },
-            "required": ["project_name", "program_name"]
-        }
-    ),
-    Tool(
-        name="get_xrefs",
-        description="Get cross-references to or from an address. Useful for understanding call graphs and data flow.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
+        )
+
+    async def _http_dev_as_metadata(self, request: Request) -> Response:
+        metadata = self.auth.dev_authorization_server_metadata(
+            request_base_url=self._request_base_url(request)
+        )
+        return JSONResponse(
+            metadata,
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    async def _http_mcp_endpoint(self, request: Request) -> Response:
+        # 1. Origin validation (DNS rebinding protection — MUST return 403)
+        origin = request.headers.get("origin")
+        if not validate_origin(origin, self.config):
+            err = MCPProtocolError(
+                INVALID_REQUEST,
+                f"Forbidden Origin header: '{origin}'",
+                http_status=403,
+            )
+            return JSONResponse(err.to_jsonrpc_response(), status_code=403)
+
+        # 2. Modern 2026-07-28 Streamable HTTP is POST-only (GET/DELETE -> 405)
+        if request.method != "POST":
+            return Response(
+                status_code=405,
+                headers={"Allow": "POST"},
+            )
+
+        base_url = self._request_base_url(request)
+
+        # 3. OAuth 2.1 Bearer authentication
+        try:
+            principal = await self.auth.authenticate(
+                request.headers.get("authorization"),
+                request_base_url=base_url,
+            )
+        except AuthChallengeError as chal:
+            return JSONResponse(
+                {"error": chal.detail},
+                status_code=chal.status_code,
+                headers={"WWW-Authenticate": chal.www_authenticate},
+            )
+
+        # 4. Content-Type check
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" not in ctype:
+            err = MCPProtocolError(
+                INVALID_REQUEST,
+                "Content-Type must be 'application/json'",
+                http_status=400,
+            )
+            return JSONResponse(err.to_jsonrpc_response(), status_code=400)
+
+        # 5. Parse JSON body
+        try:
+            body = await request.json()
+        except Exception as exc:
+            err = MCPProtocolError(PARSE_ERROR, f"Invalid JSON body: {exc}", http_status=400)
+            return JSONResponse(err.to_jsonrpc_response(), status_code=400)
+
+        # 6. Validate MCP 2026-07-28 envelope & required headers
+        headers_lower = {k.lower(): v for k, v in request.headers.items()}
+        req_id = body.get("id") if isinstance(body, dict) else None
+        try:
+            ctx = validate_request_envelope(body, headers_lower)
+        except MCPProtocolError as exc:
+            return JSONResponse(
+                exc.to_jsonrpc_response(req_id),
+                status_code=exc.http_status,
+            )
+
+        if principal is not None:
+            ctx.principal = principal.subject
+            ctx.scopes = tuple(sorted(principal.scopes))
+
+        # 7. Per-operation scope enforcement (step-up 403 insufficient_scope)
+        try:
+            req_scopes = required_scopes_for_request(ctx.method, ctx.params)
+            self.auth.require_scopes(
+                principal,
+                req_scopes,
+                request_base_url=base_url,
+                operation=ctx.method,
+            )
+        except AuthChallengeError as chal:
+            return JSONResponse(
+                {"error": chal.detail},
+                status_code=chal.status_code,
+                headers={"WWW-Authenticate": chal.www_authenticate},
+            )
+
+        # 8. Notification (no JSON-RPC id) -> 202 Accepted (empty body)
+        if ctx.request_id is None:
+            return Response(status_code=202)
+
+        # 9. Long-lived SSE endpoints: subscriptions/listen & events/stream
+        if ctx.method == "subscriptions/listen":
+            try:
+                slot, honored = self.subscriptions.validate_and_register(ctx)
+            except MCPProtocolError as exc:
+                return JSONResponse(
+                    exc.to_jsonrpc_response(ctx.request_id),
+                    status_code=exc.http_status,
+                )
+
+            snapshots = []
+            for tid in honored.get("taskIds", []):
+                snap = self.tasks.get_snapshot_if_exists(tid)
+                if snap is not None:
+                    snapshots.append(snap)
+
+            gen = self.subscriptions.stream(
+                slot,
+                honored,
+                self.server_info,
+                request.is_disconnected,
+                initial_task_snapshots=snapshots,
+                max_duration_s=self._stream_max_duration_s,
+            )
+            return StreamingResponse(
+                gen,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
                 },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
+            )
+
+        if ctx.method == "events/stream":
+            try:
+                # Validate event name & headers before opening SSE stream
+                ev_type = self.events._validate_event_type(ctx.params.get("name"))
+                from protocol import validate_x_mcp_param_headers
+
+                arguments = ctx.params.get("arguments") or {}
+                if not isinstance(arguments, dict):
+                    raise MCPProtocolError(INVALID_REQUEST, "arguments must be an object", http_status=400)
+                validate_x_mcp_param_headers(
+                    ctx.headers_lower, arguments, ev_type["inputSchema"]
+                )
+            except MCPProtocolError as exc:
+                return JSONResponse(
+                    exc.to_jsonrpc_response(ctx.request_id),
+                    status_code=exc.http_status,
+                )
+
+            gen = self.events.handle_stream(
+                ctx,
+                self.server_info,
+                request.is_disconnected,
+                max_duration_s=self._stream_max_duration_s,
+            )
+            return StreamingResponse(
+                gen,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
                 },
-                "address": {
-                    "type": "string",
-                    "description": "Address or function name to get references for"
+            )
+
+        # 10. Request-scoped SSE response when progressToken or logLevel is requested
+        wants_request_sse = (
+            ctx.accepts_sse
+            and (ctx.progress_token is not None or ctx.log_level is not None)
+        )
+        if wants_request_sse:
+            return StreamingResponse(
+                self._stream_single_request(ctx, request),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
                 },
-                "direction": {
-                    "type": "string",
-                    "enum": ["to", "from", "both"],
-                    "description": "Direction of references: 'to' (incoming), 'from' (outgoing), or 'both'",
-                    "default": "both"
-                }
-            },
-            "required": ["project_name", "program_name", "address"]
-        }
-    ),
-    Tool(
-        name="get_symbols",
-        description="Get imported and exported symbols. Shows external library dependencies and exported functions.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "type": {
-                    "type": "string",
-                    "enum": ["imports", "exports", "all"],
-                    "description": "Type of symbols to retrieve",
-                    "default": "all"
-                }
-            },
-            "required": ["project_name", "program_name"]
-        }
-    ),
-    Tool(
-        name="get_disassembly",
-        description="Get assembly instructions for a function or address range. Returns disassembled instructions with addresses and opcodes.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "function_or_address": {
-                    "type": "string",
-                    "description": "Function name or starting address (e.g., 'main' or '0x401000')"
-                },
-                "end_address": {
-                    "type": "string",
-                    "description": "Optional ending address for range disassembly"
-                },
-                "max_instructions": {
-                    "type": "integer",
-                    "description": "Maximum number of instructions to return (default: 100)",
-                    "default": 100
-                }
-            },
-            "required": ["project_name", "program_name", "function_or_address"]
-        }
-    ),
-    Tool(
-        name="get_memory_map",
-        description="Get memory sections and their permissions. Returns information about program segments, their addresses, sizes, and permissions (read/write/execute).",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                }
-            },
-            "required": ["project_name", "program_name"]
-        }
-    ),
-    Tool(
-        name="search_bytes",
-        description="Search for byte patterns in the binary. Useful for finding specific instructions, constants, or signatures.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "pattern": {
-                    "type": "string",
-                    "description": "Byte pattern to search for (hex string like 'deadbeef' or with wildcards like 'de??beef')"
-                },
-                "max_results": {
-                    "type": "integer",
-                    "description": "Maximum number of results to return (default: 100)",
-                    "default": 100
-                },
-                "start_address": {
-                    "type": "string",
-                    "description": "Optional starting address for search range"
-                },
-                "end_address": {
-                    "type": "string",
-                    "description": "Optional ending address for search range"
-                }
-            },
-            "required": ["project_name", "program_name", "pattern"]
-        }
-    ),
-    Tool(
-        name="rename_symbol",
-        description="Rename a function or variable. Updates the symbol name in the Ghidra database.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "address_or_name": {
-                    "type": "string",
-                    "description": "Current function/variable name or address"
-                },
-                "new_name": {
-                    "type": "string",
-                    "description": "New name for the symbol"
-                }
-            },
-            "required": ["project_name", "program_name", "address_or_name", "new_name"]
-        }
-    ),
-    Tool(
-        name="add_comment",
-        description="Add a comment at a specific address. Supports different comment types (EOL, Pre, Post, Plate, Repeatable).",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "address": {
-                    "type": "string",
-                    "description": "Address where to add the comment"
-                },
-                "comment": {
-                    "type": "string",
-                    "description": "Comment text"
-                },
-                "comment_type": {
-                    "type": "string",
-                    "enum": ["eol", "pre", "post", "plate", "repeatable"],
-                    "description": "Type of comment (default: 'eol')",
-                    "default": "eol"
-                }
-            },
-            "required": ["project_name", "program_name", "address", "comment"]
-        }
-    ),
-    Tool(
-        name="get_basic_blocks",
-        description="Get the control flow graph (CFG) basic blocks for a function. Returns block addresses, sizes, and flow relationships.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "function": {
-                    "type": "string",
-                    "description": "Function name or address"
-                }
-            },
-            "required": ["project_name", "program_name", "function"]
-        }
-    ),
-    Tool(
-        name="get_data_at_address",
-        description="Read and interpret data at a specific address. Can read raw bytes or interpret as specific types.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "address": {
-                    "type": "string",
-                    "description": "Address to read data from"
-                },
-                "length_or_type": {
-                    "type": "string",
-                    "description": "Number of bytes to read or data type (e.g., '16', 'int', 'pointer', 'string')"
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["hex", "decimal", "ascii", "unicode"],
-                    "description": "Output format for the data (default: 'hex')",
-                    "default": "hex"
-                }
-            },
-            "required": ["project_name", "program_name", "address"]
-        }
-    ),
-    Tool(
-        name="list_classes",
-        description="List C++ or Objective-C classes found in the binary. Includes class names, methods, and vtables.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "filter": {
-                    "type": "string",
-                    "description": "Optional regex pattern to filter class names"
-                }
-            },
-            "required": ["project_name", "program_name"]
-        }
-    ),
-    Tool(
-        name="set_function_signature",
-        description="Update a function's signature (return type and parameters). Useful for improving decompilation quality.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "function": {
-                    "type": "string",
-                    "description": "Function name or address"
-                },
-                "signature": {
-                    "type": "string",
-                    "description": "New function signature (e.g., 'int foo(char* str, int len)')"
-                }
-            },
-            "required": ["project_name", "program_name", "function", "signature"]
-        }
-    ),
-    Tool(
-        name="get_call_graph",
-        description="Get the call graph (callers and callees) for a function. Returns a tree of function call relationships.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "function": {
-                    "type": "string",
-                    "description": "Function name or address"
-                },
-                "depth": {
-                    "type": "integer",
-                    "description": "Maximum depth for call tree traversal (default: 3)",
-                    "default": 3
-                }
-            },
-            "required": ["project_name", "program_name", "function"]
-        }
-    ),
-    Tool(
-        name="emulate_function",
-        description="Execute a function using Ghidra's P-code emulator. Allows testing function behavior with custom inputs.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "function": {
-                    "type": "string",
-                    "description": "Function name or address"
-                },
-                "registers": {
-                    "type": "object",
-                    "description": "Initial register values (e.g., {'rdi': '0x1000', 'rsi': '0x20'})"
-                },
-                "memory": {
-                    "type": "object",
-                    "description": "Initial memory values (address -> bytes mapping)"
-                },
-                "max_steps": {
-                    "type": "integer",
-                    "description": "Maximum number of emulation steps (default: 1000)",
-                    "default": 1000
-                }
-            },
-            "required": ["project_name", "program_name", "function"]
-        }
-    ),
-    Tool(
-        name="patch_bytes",
-        description="Modify bytes at a specific address in the binary. Changes are saved to the Ghidra database.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_name": {
-                    "type": "string",
-                    "description": "Name of the Ghidra project"
-                },
-                "program_name": {
-                    "type": "string",
-                    "description": "Name of the program in the project"
-                },
-                "address": {
-                    "type": "string",
-                    "description": "Address where to patch bytes"
-                },
-                "bytes": {
-                    "type": "string",
-                    "description": "Hex string of bytes to write (e.g., 'deadbeef')"
-                }
-            },
-            "required": ["project_name", "program_name", "address", "bytes"]
-        }
+            )
+
+        # 11. Standard single JSON-RPC response
+        try:
+            result = await self.dispatch_rpc(ctx)
+            return JSONResponse(jsonrpc_success(ctx.request_id, result), status_code=200)
+        except MCPProtocolError as exc:
+            return JSONResponse(
+                exc.to_jsonrpc_response(ctx.request_id),
+                status_code=exc.http_status,
+            )
+
+    async def _stream_single_request(
+        self, ctx: RequestContext, request: Request
+    ) -> AsyncIterator[str]:
+        """
+        Stream request-scoped notifications (notifications/progress,
+        notifications/message) followed by the final JSON-RPC response.
+        Disconnect cancels the in-flight coroutine per MCP 2026-07-28.
+        """
+        queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+
+        async def emit_progress(
+            progress: float, total: Optional[float], message: str
+        ) -> None:
+            if ctx.progress_token is None:
+                return
+            params: Dict[str, Any] = {
+                "progressToken": ctx.progress_token,
+                "progress": progress,
+            }
+            if total is not None:
+                params["total"] = total
+            if message:
+                params["message"] = message
+            await queue.put(jsonrpc_notification("notifications/progress", params))
+
+        async def emit_log(level: str, logger: str, data: Any) -> None:
+            if not ctx.should_log(level):
+                return
+            await queue.put(
+                jsonrpc_notification(
+                    "notifications/message",
+                    {"level": level, "logger": logger, "data": data},
+                )
+            )
+
+        async def _worker() -> None:
+            try:
+                result = await self.dispatch_rpc(
+                    ctx, emit_progress=emit_progress, emit_log=emit_log
+                )
+                await queue.put(jsonrpc_success(ctx.request_id, result))
+            except MCPProtocolError as exc:
+                await queue.put(exc.to_jsonrpc_response(ctx.request_id))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await queue.put(
+                    MCPProtocolError(-32603, str(exc)).to_jsonrpc_response(
+                        ctx.request_id
+                    )
+                )
+            finally:
+                await queue.put(None)
+
+        worker_task = asyncio.create_task(_worker())
+        try:
+            while True:
+                if await request.is_disconnected():
+                    worker_task.cancel()
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item, separators=(',', ':'))}\n\n"
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except BaseException:
+                    pass
+
+
+def create_app(
+    config: Optional[ServerConfig] = None,
+    *,
+    bridge: Optional[GhidraBridge] = None,
+    webhook_transport: Optional[httpx.AsyncBaseTransport] = None,
+    stream_max_duration_s: Optional[float] = None,
+) -> Starlette:
+    """Factory creating the Starlette ASGI app."""
+    srv = GhidraMCPServer(
+        config=config,
+        bridge=bridge,
+        webhook_transport=webhook_transport,
+        stream_max_duration_s=stream_max_duration_s,
     )
-]
+    app = srv.create_asgi_app()
+    app.state.mcp_server = srv
+    return app
 
 
-@server.list_tools()
-async def list_tools() -> List[Tool]:
-    """Return the list of available tools."""
-    return TOOLS
+# Module-level ASGI app for `uvicorn server:app`
+app = create_app()
 
 
-@server.call_tool()
-async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
-    """
-    Handle tool calls from the MCP client.
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Ghidra MCP Server (MCP 2026-07-28 Streamable HTTP)"
+    )
+    parser.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Bind port (default: 8765)")
+    parser.add_argument(
+        "--auth-mode",
+        choices=["none", "bearer"],
+        default=None,
+        help="Auth mode: 'none' (local dev) or 'bearer' (OAuth 2.1)",
+    )
+    parser.add_argument(
+        "--dev-oauth-metadata",
+        action="store_true",
+        help="Expose local RFC 8414 /.well-known/oauth-authorization-server metadata",
+    )
+    args = parser.parse_args()
 
-    Args:
-        name: The tool name being called.
-        arguments: The arguments passed to the tool.
+    cfg = ServerConfig.from_env()
+    if args.host:
+        cfg.host = args.host
+    if args.port:
+        cfg.port = args.port
+    if args.auth_mode:
+        cfg.auth_mode = args.auth_mode
+    if args.dev_oauth_metadata:
+        cfg.enable_dev_oauth_metadata = True
 
-    Returns:
-        List of TextContent with the tool results.
-    """
-    try:
-        bridge = get_bridge()
-        result: Dict[str, Any] = {}
+    import uvicorn
 
-        if name == "analyze_binary":
-            result = bridge.analyze_binary(
-                binary_path=arguments["binary_path"],
-                project_name=arguments.get("project_name"),
-                timeout=arguments.get("timeout", 600),
-                force=arguments.get("force", False),
-                analysis_mode=arguments.get("analysis_mode", "default")
-            )
-
-        elif name == "list_functions":
-            result = bridge.list_functions(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                filter_pattern=arguments.get("filter"),
-                limit=arguments.get("limit", 100),
-                offset=arguments.get("offset", 0)
-            )
-
-        elif name == "decompile_function":
-            result = bridge.decompile_function(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                function=arguments["function"]
-            )
-
-        elif name == "search_strings":
-            result = bridge.search_strings(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                min_length=arguments.get("min_length", 4),
-                pattern=arguments.get("pattern")
-            )
-
-        elif name == "get_xrefs":
-            result = bridge.get_xrefs(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                address=arguments["address"],
-                direction=arguments.get("direction", "both")
-            )
-
-        elif name == "get_symbols":
-            result = bridge.get_symbols(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                symbol_type=arguments.get("type", "all")
-            )
-
-        elif name == "get_disassembly":
-            result = bridge.get_disassembly(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                identifier=arguments["function_or_address"],
-                end_address=arguments.get("end_address"),
-                max_instructions=arguments.get("max_instructions", 100)
-            )
-
-        elif name == "get_memory_map":
-            result = bridge.get_memory_map(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"]
-            )
-
-        elif name == "search_bytes":
-            result = bridge.search_bytes(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                pattern=arguments["pattern"],
-                max_results=arguments.get("max_results", 100),
-                start_address=arguments.get("start_address"),
-                end_address=arguments.get("end_address")
-            )
-
-        elif name == "rename_symbol":
-            result = bridge.rename_symbol(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                identifier=arguments["address_or_name"],
-                new_name=arguments["new_name"]
-            )
-
-        elif name == "add_comment":
-            result = bridge.add_comment(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                address=arguments["address"],
-                comment=arguments["comment"],
-                comment_type=arguments.get("comment_type", "eol")
-            )
-
-        elif name == "get_basic_blocks":
-            result = bridge.get_basic_blocks(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                function=arguments["function"]
-            )
-
-        elif name == "get_data_at_address":
-            result = bridge.get_data_at_address(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                address=arguments["address"],
-                length_or_type=arguments.get("length_or_type", "32"),
-                format_type=arguments.get("format", "hex")
-            )
-
-        elif name == "list_classes":
-            result = bridge.list_classes(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                filter_pattern=arguments.get("filter")
-            )
-
-        elif name == "set_function_signature":
-            result = bridge.set_function_signature(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                function=arguments["function"],
-                signature=arguments["signature"]
-            )
-
-        elif name == "get_call_graph":
-            result = bridge.get_call_graph(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                function=arguments["function"],
-                depth=arguments.get("depth", 3)
-            )
-
-        elif name == "emulate_function":
-            result = bridge.emulate_function(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                function=arguments["function"],
-                registers=arguments.get("registers"),
-                memory=arguments.get("memory"),
-                max_steps=arguments.get("max_steps", 1000)
-            )
-
-        elif name == "patch_bytes":
-            result = bridge.patch_bytes(
-                project_name=arguments["project_name"],
-                program_name=arguments["program_name"],
-                address=arguments["address"],
-                hex_bytes=arguments["bytes"]
-            )
-
-        else:
-            result = {"status": "error", "error": f"Unknown tool: {name}"}
-
-        return [TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    except GhidraError as e:
-        error_result = {"status": "error", "error": str(e)}
-        return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
-
-    except Exception as e:
-        error_result = {"status": "error", "error": f"Unexpected error: {e}"}
-        return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
-
-
-async def main():
-    """Run the MCP server."""
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, server.create_initialization_options())
+    asgi = create_app(cfg)
+    uvicorn.run(asgi, host=cfg.host, port=cfg.port, log_level="info")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

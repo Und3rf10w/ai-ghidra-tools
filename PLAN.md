@@ -21,7 +21,7 @@ Upgrade `./ai-ghidra-tools` from a legacy stdio MCP server (18 verbose tools) to
   - Add `subscriptions.py` (`subscriptions/listen` SSE stream with `notifications/subscriptions/acknowledged`, `taskIds`, `resourceSubscriptions`, `eventsListChanged`, keep-alives).
   - Build (`py_compile`) & unit test Stage 3 (`tests/test_stage3_extensions.py`), then commit.
 
-- [ ] **Stage 4: MCP Apps (`io.modelcontextprotocol/ui`), Consolidated Token-Efficient Tools, Resources, Prompts & Streamable HTTP ASGI Server**
+- [x] **Stage 4: MCP Apps (`io.modelcontextprotocol/ui`), Consolidated Token-Efficient Tools, Resources, Prompts & Streamable HTTP ASGI Server**
   - Add `apps/` (`ui://ghidra/binary-overview.html`, `ui://ghidra/code-viewer.html`, `ui://ghidra/call-graph.html` with `text/html;profile=mcp-app`, strict CSP, and `2026-01-26` `postMessage` JSON-RPC bridge).
   - Add `tools.py` (8 model-visible consolidated tools + 2 `visibility: ["app"]` UI helper tools, JSON Schema 2020-12 `inputSchema`/`outputSchema`, `x-mcp-header`, compact text + `structuredContent` + `resource_link`, batch `annotate_program`, MRTR form elicitation on `patch_bytes`, async Tasks).
   - Add `resources.py` (`ghidra://` resources & RFC 6570 templates, curated RE prompts, `completion/complete`, `ui://` & `skill://` reads).
