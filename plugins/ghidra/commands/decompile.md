@@ -1,39 +1,28 @@
 ---
 name: ghidra-decompile
-description: Decompile a function to C pseudocode using Ghidra
+description: Decompile a function to C pseudocode, disassembly, or CFG using Ghidra MCP 2026-07-28
 allowed-tools:
-  - mcp__ghidra_ghidra-mcp__decompile_function
-  - mcp__ghidra_ghidra-mcp__list_functions
-  - mcp__ghidra_ghidra-mcp__get_xrefs
+  - mcp__ghidra_ghidra-mcp__inspect_code
+  - mcp__ghidra_ghidra-mcp__inspect_program
+  - mcp__ghidra_ghidra-mcp__trace_references
 ---
 
 # Ghidra Function Decompilation
 
-Decompile a specific function to C pseudocode.
+Decompile a function to C pseudocode (and optionally view disassembly, CFG, and references).
 
 ## Arguments
 
-- `function` (required): Function name or address (e.g., "main" or "0x401000")
-- `project_name` (required): Ghidra project name (from previous analysis)
-- `program_name` (required): Program name in the project (usually binary filename)
+- `target` (required): Function name or hex address (e.g. `main` or `0x401000`)
+- `program_id` (required): Stateless handle `<project>/<program>` from `analyze_binary` (or discover via `inspect_program(view="projects")`)
+- `view` (optional): `decompile` (default), `disassembly`, `cfg`, or `all`
 
 ## Process
 
-1. Use `decompile_function` to get the C pseudocode
-2. If function not found, use `list_functions` to help locate it
-3. Present the decompiled code with syntax highlighting
-4. Optionally get cross-references to understand call context
+1. Call `inspect_code(program_id=..., target=..., view=...)`.
+2. If the function is not found, search with `inspect_program(view="functions", program_id=..., filter=..., limit=25)`.
+3. Optionally call `trace_references(program_id=..., target=..., mode="both", depth=1)` to inspect callers, callees, and data xrefs.
 
 ## Output
 
-Display:
-- Function signature
-- Decompiled C code in a code block
-- Local variables and their types
-- Calling/called functions (if relevant)
-
-## Tips
-
-- If analyzing a new binary, run `/ghidra-analyze` first
-- Function names may be mangled in C++ binaries
-- Use addresses (0x...) if function names are unclear
+Display the signature, decompiled C code, local variables, and call context.

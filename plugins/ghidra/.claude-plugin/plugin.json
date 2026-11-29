@@ -1,9 +1,18 @@
 {
   "name": "ghidra",
-  "version": "1.1.0",
-  "description": "Ghidra reverse engineering integration for Claude Code - analyze binaries, decompile functions, find strings, and trace cross-references",
+  "version": "2.0.0",
+  "description": "Ghidra reverse engineering MCP 2026-07-28 Streamable HTTP server with MCP Apps, Tasks, Skills, Events, Server Card, and OAuth 2.1",
   "author": {
-    "name": "Claude Code Plugin"
+    "name": "und3rf10w"
   },
-  "keywords": ["ghidra", "reverse-engineering", "decompiler", "binary-analysis", "disassembler"]
+  "keywords": [
+    "ghidra",
+    "mcp",
+    "mcp-2026-07-28",
+    "streamable-http",
+    "mcp-apps",
+    "reverse-engineering",
+    "decompiler",
+    "binary-analysis"
+  ]
 }

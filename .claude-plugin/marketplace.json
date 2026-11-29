@@ -5,15 +5,15 @@
     "email": "noemail@example.com"
   },
   "metadata": {
-    "description": "Ghidra reverse engineering tools for Claude Code",
-    "version": "1.0.0"
+    "description": "Ghidra reverse engineering MCP 2026-07-28 Streamable HTTP server and plugin for Claude Code",
+    "version": "2.0.0"
   },
   "plugins": [
     {
       "name": "ghidra",
-      "version": "1.1.0",
+      "version": "2.0.0",
       "source": "./plugins/ghidra",
-      "description": "Ghidra reverse engineering integration - analyze binaries, decompile functions, find strings, trace cross-references"
+      "description": "Ghidra MCP 2026-07-28 Streamable HTTP server with MCP Apps, Tasks, Skills, Events, Server Card, and OAuth 2.1"
     }
   ]
 }

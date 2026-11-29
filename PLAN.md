@@ -28,6 +28,6 @@ Upgrade `./ai-ghidra-tools` from a legacy stdio MCP server (18 verbose tools) to
   - Rewrite `server.py` as Starlette Streamable HTTP ASGI server (`POST /mcp`, `405` on `GET`/`DELETE`, request-scoped SSE with cancel-on-disconnect, all well-known & card routes, CLI runner).
   - Build (`py_compile`) & run full end-to-end ASGI integration tests (`tests/test_mcp_2026_07_28.py`), then commit.
 
-- [ ] **Stage 5: Plugin Manifests, `.mcp.json`, Agents, Commands, README & Final Verification**
+- [x] **Stage 5: Plugin Manifests, `.mcp.json`, Agents, Commands, README & Final Verification**
   - Update `.claude-plugin/marketplace.json`, `plugins/ghidra/.claude-plugin/plugin.json`, `plugins/ghidra/.mcp.json` (Streamable HTTP URL), `plugins/ghidra/agents/reverse-engineer.md`, `plugins/ghidra/commands/analyze.md`, `plugins/ghidra/commands/decompile.md`, and `README.md`.
   - Run full compile + complete test suite verification across all stages, verify clean git status, and commit.

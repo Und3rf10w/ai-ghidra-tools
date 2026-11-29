@@ -1,41 +1,31 @@
 ---
 name: ghidra-analyze
-description: Analyze a binary file with Ghidra reverse engineering framework
+description: Analyze a binary file with the Ghidra MCP 2026-07-28 server
 allowed-tools:
   - mcp__ghidra_ghidra-mcp__analyze_binary
-  - mcp__ghidra_ghidra-mcp__list_functions
-  - mcp__ghidra_ghidra-mcp__search_strings
+  - mcp__ghidra_ghidra-mcp__inspect_program
+  - mcp__ghidra_ghidra-mcp__search_binary
 ---
 
 # Ghidra Binary Analysis
 
-Analyze the specified binary file using Ghidra.
+Analyze the specified binary file using the Ghidra MCP `2026-07-28` server.
 
 ## Arguments
 
 - `binary_path` (required): Path to the binary file to analyze
+- `analysis_mode` (optional): `default` or `minimal`
 
 ## Process
 
-1. Use `analyze_binary` to import and analyze the binary
-2. Report the program metadata:
-   - Architecture and compiler
-   - Entry point address
-   - Number of functions
-   - Memory layout
-3. Optionally list interesting functions (main, entry, etc.)
-4. Optionally search for interesting strings
+1. Call `analyze_binary(binary_path=..., analysis_mode=...)` to obtain the stateless `program_id` (`<project>/<program>`).
+2. Use `inspect_program` with `view="memory_map"` and `view="symbols"` (`symbol_type="imports"`, `limit=40`) to check sections (flagging any RWX blocks) and external dependencies.
+3. Use `inspect_program(view="functions", detail="compact", limit=30)` and `search_binary(mode="strings", limit=30)` to surface notable functions and strings without flooding context.
 
 ## Output
 
-Provide a summary including:
-- Binary format and architecture
-- Entry point
-- Function count
-- Notable functions found
-- Interesting strings (if any)
-
-After analysis, inform the user they can:
-- Use `/ghidra-decompile <function>` to decompile specific functions
-- Ask to search for specific strings or patterns
-- Request cross-reference analysis
+Report:
+- `program_id`, format, architecture, compiler, and image base
+- Function count and memory section permissions
+- Notable entry points / imports / strings
+- Next steps (`/ghidra-decompile <target> <program_id>`, `trace_references`, or `inspect_code`)
