@@ -14,7 +14,7 @@ Upgrade `./ai-ghidra-tools` from a legacy stdio MCP server (18 verbose tools) to
   - Add `server_card.py` (`GET /mcp/server-card` with `application/mcp-server-card+json`, ETag/`304`, required CORS, Draft 2020-12 schema compliance, and `GET /.well-known/ai-catalog.json`).
   - Build (`py_compile`) & unit test Stage 2 (`tests/test_stage2_auth_card.py`), then commit.
 
-- [ ] **Stage 3: Official Extensions — Tasks (`SEP-2663`), Events (`SEP-3415`), Skills (`SEP-2640`), & Subscriptions (`SEP-2575`)**
+- [x] **Stage 3: Official Extensions — Tasks (`SEP-2663`), Events (`SEP-3415`), Skills (`SEP-2640`), & Subscriptions (`SEP-2575`)**
   - Add `tasks.py` (`io.modelcontextprotocol/tasks`: `CreateTaskResult`, `tasks/get`, `tasks/update`, `tasks/cancel`, `-32021`, `isError` -> `completed`).
   - Add `events.py` (`io.modelcontextprotocol/events`: 5 Ghidra EventTypes, `events/list`, `events/poll`, `events/stream`, `events/subscribe` with Standard Webhooks HMAC-SHA256 & verification challenge, `events/unsubscribe`, `-32023..-32027`).
   - Add `skills.py` (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get`, `resources/directory/read`, `skill://` sha256 manifests) and author 4 SEP-2640 skills under `plugins/ghidra/skills/`.
