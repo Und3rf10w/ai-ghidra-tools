@@ -1,9 +1,68 @@
 {
   "name": "ghidra",
-  "version": "1.1.0",
-  "description": "Ghidra reverse engineering integration for Claude Code - analyze binaries, decompile functions, find strings, and trace cross-references",
+  "version": "2.0.1",
+  "description": "Ghidra reverse engineering MCP 2026-07-28 Streamable HTTP server with MCP Apps, Tasks, Skills, Events, Server Card, and OAuth 2.1",
   "author": {
-    "name": "Claude Code Plugin"
+    "name": "und3rf10w"
   },
-  "keywords": ["ghidra", "reverse-engineering", "decompiler", "binary-analysis", "disassembler"]
+  "keywords": [
+    "ghidra",
+    "mcp",
+    "mcp-2026-07-28",
+    "streamable-http",
+    "mcp-apps",
+    "reverse-engineering",
+    "decompiler",
+    "binary-analysis"
+  ],
+  "userConfig": {
+    "ghidra_install": {
+      "type": "string",
+      "title": "Ghidra installation directory",
+      "description": "Path to the Ghidra installation directory containing support/analyzeHeadless[.bat]. Leave empty to use GHIDRA_INSTALL or the built-in default.",
+      "default": ""
+    },
+    "prefer_env_ghidra_install": {
+      "type": "boolean",
+      "title": "Prefer GHIDRA_INSTALL env var over userConfig",
+      "description": "When true (default), a non-empty GHIDRA_INSTALL environment variable takes precedence over ghidra_install in userConfig/plugin config. Set to false to make userConfig authoritative.",
+      "default": true
+    },
+    "jvm_max_heap": {
+      "type": "string",
+      "title": "Ghidra JVM max heap (-Xmx)",
+      "description": "Maximum Java heap size for Ghidra headless runs (e.g., '4G', '6G', '8g', or '-Xmx8g').",
+      "default": "4G"
+    },
+    "close_programs_on_switch": {
+      "type": "boolean",
+      "title": "Close programs on binary switch",
+      "description": "Close/release previously open programs when switching binaries instead of keeping every analyzed binary pinned open.",
+      "default": true
+    },
+    "max_open_programs": {
+      "type": "number",
+      "title": "Max open programs",
+      "description": "Maximum number of Ghidra programs (and concurrent headless JVM slots) allowed open at once (minimum 1).",
+      "default": 1
+    },
+    "data_dir": {
+      "type": "string",
+      "title": "Plugin data / temp directory",
+      "description": "Directory for disassembly/code dumps and split per-topic findings. Empty string uses CLAUDE_PLUGIN_DATA when set, otherwise '<system temp>/ghidra-mcp'.",
+      "default": ""
+    },
+    "dump_line_threshold": {
+      "type": "number",
+      "title": "Auto-spill dump line threshold",
+      "description": "Line/instruction count above which inspect_code automatically writes disassembly, decompilation, or CFG dumps to disk instead of returning them inline.",
+      "default": 60
+    },
+    "dump_char_threshold": {
+      "type": "number",
+      "title": "Auto-spill dump character threshold",
+      "description": "Character length above which inspect_code automatically writes dumps to disk instead of returning them inline.",
+      "default": 4096
+    }
+  }
 }
