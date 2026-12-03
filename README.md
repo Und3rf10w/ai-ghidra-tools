@@ -205,6 +205,11 @@ Plugin options are declared in `plugins/ghidra/.claude-plugin/plugin.json` (`use
 | `GHIDRA_INSTALL` / `CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL` / `ghidra_install` | `--ghidra-install` | `~/work/reverse/ghidra_12.0.2_PUBLIC` | Path to Ghidra installation containing `support/analyzeHeadless[.bat]`. Precedence between `GHIDRA_INSTALL` and `userConfig` (`ghidra_install`) is controlled by `prefer_env_ghidra_install` (`--ghidra-install` always overrides both). |
 | `GHIDRA_MCP_PREFER_ENV_GHIDRA_INSTALL` / `prefer_env_ghidra_install` | `--[no-]prefer-env-ghidra-install` | `true` | When `true` (default), a non-empty `GHIDRA_INSTALL` env var takes precedence over `ghidra_install` in `userConfig`/plugin config. Set to `false` to make `userConfig` authoritative (falling back to `GHIDRA_INSTALL` when `ghidra_install` is empty). |
 | `GHIDRA_WORKSPACE` | — | `~/.claude/ghidra-workspace` | Persistent Ghidra project & metadata cache directory |
+| `GHIDRA_SERVER_URL` / `ghidra_server_url` | `--ghidra-server-url` | *(none)* | Optional Ghidra Server repository URL (`ghidra://<host>[:<port>]/<repo>[/<folder>]`) for collaborative shared projects. Leave empty for local `.gpr` projects. |
+| `GHIDRA_SERVER_USER` / `ghidra_server_user` | `--ghidra-server-user` | *(none)* | Optional Ghidra Server userID passed via `-connect <userID>` (requires Ghidra Server `-u`) |
+| `GHIDRA_SERVER_KEYSTORE` / `ghidra_server_keystore` | `--ghidra-server-keystore` | *(none)* | Path to a passwordless PKI keystore or PEM-format RSA SSH private key (`-keystore`) for non-interactive headless auth |
+| `GHIDRA_SERVER_COMMIT_PREFIX` | `--ghidra-server-commit-prefix` | `ghidra-mcp` | Prefix used in `-commit` messages for mutating operations on shared repositories |
+| `GHIDRA_SERVER_MAP_OAUTH_USER` | `--[no-]ghidra-server-map-oauth-user` | `false` | When using `--auth-mode bearer`, map each authenticated OAuth principal `sub` to `-connect <userID>` for per-user Ghidra Server attribution & RBAC |
 | `GHIDRA_MCP_CONFIG` | `--config` | *(none)* | Path to a JSON plugin config file |
 | `GHIDRA_MCP_DATA_DIR` / `CLAUDE_PLUGIN_DATA` / `data_dir` | `--data-dir` | `CLAUDE_PLUGIN_DATA` or `<temp>/ghidra-mcp` | Root directory for disk-spilled dumps and split findings |
 | `GHIDRA_MCP_DUMP_LINE_THRESHOLD` / `dump_line_threshold` | `--dump-line-threshold` | `60` | Line/instruction threshold above which `inspect_code` (`output_mode="auto"`) writes dumps to disk |
@@ -246,6 +251,27 @@ To prevent long reverse-engineering sessions from exhausting LLM context on larg
     topics/
       <topic>.md          # Focused per-topic notes (e.g. attack-surface.md, crypto.md, iocs.md)
 ```
+
+---
+
+## Collaborative Multiplayer (Ghidra Server `ghidra://` Shared Projects)
+
+To share binaries across multiple AI sessions, teammates, and live Ghidra GUI analysts without local `.gpr` file-lock contention, point the server at an existing **Ghidra Server** repository (default port `13100`):
+
+```bash
+python plugins/ghidra/servers/ghidra-mcp/server.py \
+  --host 127.0.0.1 --port 8765 \
+  --ghidra-server-url ghidra://re-server.internal:13100/team_repo \
+  --ghidra-server-user alice \
+  --ghidra-server-keystore /path/to/alice_rsa_pem.key \
+  --max-open-programs 4
+```
+
+How shared project mode behaves:
+- **Concurrent read-only inspection**: Read-only tools (`inspect_program`, `inspect_code`, `trace_references`, `search_binary`, `emulate_function`) run with `-readOnly` and execute concurrently up to `max_open_programs` without local `.gpr` lock contention.
+- **Versioned commits on writes**: Mutating tools (`analyze_binary`, `annotate_program`, `patch_bytes`) omit `-readOnly` and pass `-commit "<prefix> (<user>): <action>"`, creating versioned commits visible immediately to human analysts in Ghidra GUI.
+- **Repository & folder mapping**: Opening an existing program at the repository root uses `<repo>/<program>` (e.g., `team_repo/httpd`); custom `project_name` or hashed imports target subfolders (`ghidra://.../team_repo/<project_name>`).
+- **Non-interactive auth requirements**: Ghidra headless batch mode requires a **passwordless PEM RSA SSH key** (`ssh-keygen -b 2048 -t rsa -m pem`, not OpenSSH format), a **passwordless PKI keystore**, or anonymous read-only access. Using `-connect <userID>` (or `--ghidra-server-map-oauth-user` with OAuth 2.1) requires the Ghidra Server to be started with `-u`.
 
 ---
 
@@ -307,5 +333,6 @@ Test suites included under `plugins/ghidra/tests/`:
 - `test_mcp_2026_07_28.py` — End-to-end Starlette ASGI Streamable HTTP integration tests
 - `test_stdio_bridge.py` — Stdio-to-Streamable-HTTP bridge lifecycle and protocol translation
 - `test_resource_config.py` — Config precedence, JVM heap, and LRU program concurrency limits
+- `test_shared_projects.py` — Ghidra Server (`ghidra://`) URL validation, `-readOnly`/`-commit` commands, concurrent readers, and OAuth user mapping
 - `test_dump_and_findings.py` — Auto-spill dump thresholds and split findings layout
 - `test_ghidra_mcp.py` — Live end-to-end Ghidra integration test (requires a local Ghidra installation and `/bin/ls`)

@@ -548,14 +548,16 @@ class TestPluginResourceConfig(unittest.TestCase):
                 self.assertEqual([p["program_id"] for p in projs_a], ["projA/alpha.dll"])
                 self.assertEqual([p["program_id"] for p in projs_b], ["projB/beta.dll"])
 
-                # Bridge pool has both distinct (install, workspace) bridges
+                # Bridge pool has both distinct (install, workspace, server_url, server_user) bridges
                 srv = app_enabled.state.mcp_server
                 self.assertEqual(len(srv._bridge_pool), 2)
                 self.assertEqual(
-                    srv._bridge_pool[(str(gh_a), str(ws_a))].ghidra_path, gh_a
+                    srv._bridge_pool[(str(gh_a), str(ws_a), None, None)].ghidra_path,
+                    gh_a,
                 )
                 self.assertEqual(
-                    srv._bridge_pool[(str(gh_b), str(ws_b))].ghidra_path, gh_b
+                    srv._bridge_pool[(str(gh_b), str(ws_b), None, None)].ghidra_path,
+                    gh_b,
                 )
 
                 # /health reflects allowClientPaths + bridgePoolSize

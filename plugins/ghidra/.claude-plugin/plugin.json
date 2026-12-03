@@ -28,6 +28,24 @@
       "description": "When true (default), a non-empty GHIDRA_INSTALL environment variable takes precedence over ghidra_install in userConfig/plugin config. Set to false to make userConfig authoritative.",
       "default": true
     },
+    "ghidra_server_url": {
+      "type": "string",
+      "title": "Ghidra Server shared repository URL",
+      "description": "Optional Ghidra Server URL for collaborative shared projects (e.g., 'ghidra://host:13100/my_repo' or 'ghidra://host:13100/my_repo/folder'). Leave empty to use local .gpr projects.",
+      "default": ""
+    },
+    "ghidra_server_user": {
+      "type": "string",
+      "title": "Ghidra Server userID (-connect)",
+      "description": "Optional Ghidra Server username passed via -connect <userID> (requires Ghidra Server started with -u).",
+      "default": ""
+    },
+    "ghidra_server_keystore": {
+      "type": "string",
+      "title": "Ghidra Server keystore / SSH key (-keystore)",
+      "description": "Optional path to a passwordless PKI keystore or PEM-format RSA SSH private key for non-interactive headless authentication to a Ghidra Server.",
+      "default": ""
+    },
     "jvm_max_heap": {
       "type": "string",
       "title": "Ghidra JVM max heap (-Xmx)",

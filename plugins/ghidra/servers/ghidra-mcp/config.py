@@ -13,6 +13,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import urlsplit
 
 
 PROTOCOL_VERSION = "2026-07-28"
@@ -227,6 +228,131 @@ def resolve_ghidra_install(
     return cfg_clean or env_clean
 
 
+_GHIDRA_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
+_GHIDRA_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
+_GHIDRA_USER_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,128}$")
+DEFAULT_GHIDRA_SERVER_PORT = 13100
+
+
+@dataclass(frozen=True)
+class GhidraServerTarget:
+    """Parsed Ghidra Server shared repository URL (`ghidra://host[:port]/repo[/folder]`)."""
+
+    host: str
+    port: Optional[int]
+    repository: str
+    folder_path: Optional[str] = None
+
+    @property
+    def authority(self) -> str:
+        host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        if self.port is not None:
+            return f"{host_fmt}:{self.port}"
+        return host_fmt
+
+    @property
+    def base_url(self) -> str:
+        return f"ghidra://{self.authority}/{self.repository}"
+
+    @property
+    def url(self) -> str:
+        if self.folder_path:
+            return f"{self.base_url}/{self.folder_path}"
+        return self.base_url
+
+    def url_for_project(self, project_name: Optional[str] = None) -> str:
+        """
+        Map a logical `project_name` (from `program_id = "<project>/<program>"`)
+        onto a Ghidra Server repository URL:
+          - If `project_name` is empty or matches the repository name (or the
+            configured folder leaf), target `self.url` directly so existing
+            programs at the repository/folder root can be opened as `<repo>/<prog>`.
+          - Otherwise append `project_name` as a subfolder under `self.url` so
+            distinct binaries / analyses never collide in the shared repository.
+        """
+        if not project_name or not str(project_name).strip():
+            return self.url
+        seg = str(project_name).strip().strip("/")
+        if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
+            raise ValueError(
+                f"Invalid project_name '{project_name}' for Ghidra Server repository URL"
+            )
+        if seg == self.repository:
+            return self.url
+        if self.folder_path and seg == self.folder_path.rsplit("/", 1)[-1]:
+            return self.url
+        return f"{self.url}/{seg}"
+
+
+def parse_ghidra_server_url(raw: Optional[str]) -> Optional[GhidraServerTarget]:
+    """
+    Validate and parse a Ghidra Server URL of the form:
+      ghidra://<host>[:<port>]/<repository_name>[/<folder_path>]
+    Returns None if `raw` is None or blank.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if any(ch in text for ch in ("\r", "\n", "\t", "\x00")):
+        raise ValueError("Invalid ghidra_server_url: control characters are not allowed")
+
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() != "ghidra":
+        raise ValueError(
+            f"Invalid ghidra_server_url '{raw}'. Expected 'ghidra://<host>[:<port>]/<repository>[/<folder>]'."
+        )
+    if parsed.username or parsed.password:
+        raise ValueError(
+            "Invalid ghidra_server_url: embed credentials via ghidra_server_user / ghidra_server_keystore, not in the URL."
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            "Invalid ghidra_server_url: query strings and fragments are not supported by analyzeHeadless."
+        )
+
+    host = parsed.hostname
+    if not host or not _GHIDRA_HOST_RE.match(host):
+        raise ValueError(f"Invalid host in ghidra_server_url '{raw}'.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in ghidra_server_url '{raw}': {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range in ghidra_server_url '{raw}'.")
+
+    raw_segments = [s for s in parsed.path.split("/") if s]
+    if not raw_segments:
+        raise ValueError(
+            f"Invalid ghidra_server_url '{raw}': missing repository name (expected ghidra://<host>/<repo>)."
+        )
+    for seg in raw_segments:
+        if seg in (".", "..") or "\\" in seg or not _GHIDRA_SEGMENT_RE.match(seg):
+            raise ValueError(
+                f"Invalid path segment '{seg}' in ghidra_server_url '{raw}'."
+            )
+
+    repo = raw_segments[0]
+    folder = "/".join(raw_segments[1:]) if len(raw_segments) > 1 else None
+    return GhidraServerTarget(host=host, port=port, repository=repo, folder_path=folder)
+
+
+def sanitize_ghidra_user(raw: Optional[str]) -> Optional[str]:
+    """Validate an optional Ghidra Server userID passed to `-connect <userID>`."""
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if not _GHIDRA_USER_RE.match(val):
+        raise ValueError(
+            f"Invalid Ghidra Server userID '{raw}'. Allowed characters: letters, digits, '.', '_', '@', '+', '-'."
+        )
+    return val
+
+
 def resolve_data_dir(raw: Optional[Union[str, Path]] = None) -> Path:
     """
     Resolve the directory used for disk-spilled dumps and split findings.
@@ -320,6 +446,11 @@ class ServerConfig:
     ghidra_install: Optional[str] = None
     prefer_env_ghidra_install: bool = True
     ghidra_workspace: Optional[str] = None
+    ghidra_server_url: Optional[str] = None
+    ghidra_server_user: Optional[str] = None
+    ghidra_server_keystore: Optional[str] = None
+    ghidra_server_commit_prefix: str = "ghidra-mcp"
+    ghidra_server_map_oauth_user: bool = False
     jvm_max_heap: str = "4G"
     close_programs_on_switch: bool = True
     max_open_programs: int = 1
@@ -354,6 +485,17 @@ class ServerConfig:
         self.prefer_env_ghidra_install = parse_bool_option(
             self.prefer_env_ghidra_install, default=True
         )
+        parsed_srv = parse_ghidra_server_url(self.ghidra_server_url)
+        self.ghidra_server_url = parsed_srv.url if parsed_srv is not None else None
+        self.ghidra_server_user = sanitize_ghidra_user(self.ghidra_server_user)
+        if isinstance(self.ghidra_server_keystore, str):
+            self.ghidra_server_keystore = self.ghidra_server_keystore.strip() or None
+        self.ghidra_server_commit_prefix = (
+            str(self.ghidra_server_commit_prefix or "ghidra-mcp").strip() or "ghidra-mcp"
+        )
+        self.ghidra_server_map_oauth_user = parse_bool_option(
+            self.ghidra_server_map_oauth_user, default=False
+        )
         self.jvm_max_heap = normalize_jvm_max_heap(self.jvm_max_heap, default="4G")
         self.close_programs_on_switch = parse_bool_option(
             self.close_programs_on_switch, default=True
@@ -368,6 +510,14 @@ class ServerConfig:
         self.dump_char_threshold = parse_positive_int(
             self.dump_char_threshold, default=4096, name="dump_char_threshold"
         )
+
+    @property
+    def ghidra_server_target(self) -> Optional[GhidraServerTarget]:
+        return parse_ghidra_server_url(self.ghidra_server_url)
+
+    @property
+    def is_shared_project_mode(self) -> bool:
+        return self.ghidra_server_url is not None
 
     @property
     def resolved_ghidra_install(self) -> Path:
@@ -494,6 +644,48 @@ class ServerConfig:
             prefer_env=resolved_prefer_env_ghidra,
         )
 
+        # Optional Ghidra Server shared repository settings
+        ghidra_server_url_raw: Any = _first_env(
+            "GHIDRA_SERVER_URL",
+            "GHIDRA_MCP_SERVER_URL",
+            "CLAUDE_PLUGIN_OPTION_GHIDRA_SERVER_URL",
+        )
+        if ghidra_server_url_raw is None:
+            cfg_srv_url = plugin_opts.get("ghidra_server_url")
+            if isinstance(cfg_srv_url, str) and cfg_srv_url.strip():
+                ghidra_server_url_raw = cfg_srv_url.strip()
+
+        ghidra_server_user_raw: Any = _first_env(
+            "GHIDRA_SERVER_USER",
+            "GHIDRA_MCP_SERVER_USER",
+            "CLAUDE_PLUGIN_OPTION_GHIDRA_SERVER_USER",
+        )
+        if ghidra_server_user_raw is None:
+            cfg_srv_user = plugin_opts.get("ghidra_server_user")
+            if isinstance(cfg_srv_user, str) and cfg_srv_user.strip():
+                ghidra_server_user_raw = cfg_srv_user.strip()
+
+        ghidra_server_keystore_raw: Any = _first_env(
+            "GHIDRA_SERVER_KEYSTORE",
+            "GHIDRA_MCP_SERVER_KEYSTORE",
+            "CLAUDE_PLUGIN_OPTION_GHIDRA_SERVER_KEYSTORE",
+        )
+        if ghidra_server_keystore_raw is None:
+            cfg_srv_ks = plugin_opts.get("ghidra_server_keystore")
+            if isinstance(cfg_srv_ks, str) and cfg_srv_ks.strip():
+                ghidra_server_keystore_raw = cfg_srv_ks.strip()
+
+        ghidra_server_commit_prefix = (
+            _first_env("GHIDRA_SERVER_COMMIT_PREFIX", "GHIDRA_MCP_COMMIT_PREFIX")
+            or str(plugin_opts.get("ghidra_server_commit_prefix") or "ghidra-mcp")
+        )
+        ghidra_server_map_oauth_user = parse_bool_option(
+            _first_env("GHIDRA_SERVER_MAP_OAUTH_USER", "GHIDRA_MCP_MAP_OAUTH_USER"),
+            default=parse_bool_option(
+                plugin_opts.get("ghidra_server_map_oauth_user"), default=False
+            ),
+        )
+
         jvm_heap_raw = _first_env(
             "GHIDRA_MCP_JVM_MAX_HEAP",
             "GHIDRA_HEADLESS_MAXMEM",
@@ -589,6 +781,11 @@ class ServerConfig:
             ghidra_install=ghidra_install,
             prefer_env_ghidra_install=resolved_prefer_env_ghidra,
             ghidra_workspace=os.environ.get("GHIDRA_WORKSPACE"),
+            ghidra_server_url=ghidra_server_url_raw,
+            ghidra_server_user=ghidra_server_user_raw,
+            ghidra_server_keystore=ghidra_server_keystore_raw,
+            ghidra_server_commit_prefix=ghidra_server_commit_prefix,
+            ghidra_server_map_oauth_user=ghidra_server_map_oauth_user,
             jvm_max_heap=jvm_max_heap,
             close_programs_on_switch=close_programs_on_switch,
             max_open_programs=max_open_programs,
