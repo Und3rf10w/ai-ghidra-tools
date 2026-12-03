@@ -4,11 +4,15 @@ Configuration for the Ghidra MCP Server (2026-07-28 Streamable HTTP).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import secrets
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 
 PROTOCOL_VERSION = "2026-07-28"
@@ -16,7 +20,7 @@ SUPPORTED_VERSIONS = [PROTOCOL_VERSION]
 
 SERVER_NAME = "ghidra-mcp"
 SERVER_CARD_NAME = "io.github.und3rf10w/ghidra-mcp"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.0.1"
 SERVER_TITLE = "Ghidra Reverse Engineering MCP Server"
 SERVER_DESCRIPTION = (
     "Binary analysis, decompilation, CFG, emulation, and patching via Ghidra."
@@ -73,6 +77,181 @@ def _parse_static_tokens(raw: Optional[str]) -> Dict[str, Dict[str, object]]:
     return tokens
 
 
+_JVM_HEAP_RE = re.compile(r"^(?:-?[Xx][Mm][Xx])?([1-9]\d*[kKmMgG])$")
+
+
+def normalize_jvm_max_heap(value: Optional[str], default: str = "4G") -> str:
+    """
+    Normalize a JVM max heap setting (e.g. '8g', '6G', '4096m', '-Xmx8g')
+    into the bare size form expected by Ghidra's GHIDRA_HEADLESS_MAXMEM ('8g').
+    """
+    if value is None:
+        return default
+    raw = str(value).strip()
+    if not raw:
+        return default
+    match = _JVM_HEAP_RE.match(raw)
+    if not match:
+        raise ValueError(
+            f"Invalid jvm_max_heap value '{value}'. "
+            "Expected '<digits><k|m|g>' or '-Xmx<digits><k|m|g>' (e.g. '8g', '6G', '-Xmx6g')."
+        )
+    return match.group(1)
+
+
+def parse_bool_option(value: Any, default: bool) -> bool:
+    """Parse boolean config values from JSON or environment strings."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    raw = str(value).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean option value: '{value}'")
+
+
+def parse_positive_int(value: Any, default: int, *, name: str = "value") -> int:
+    """Parse a positive integer (>= 1) from JSON or environment strings."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid integer for {name}: {value!r}")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"Invalid integer for {name}: {value!r}")
+        parsed = int(value)
+    else:
+        parsed = int(str(value).strip())
+    if parsed < 1:
+        raise ValueError(f"{name} must be >= 1, got {parsed}")
+    return parsed
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_plugin_config_options(
+    plugin_root: Path,
+    *,
+    config_file: Optional[Path] = None,
+    include_user_settings: bool = True,
+) -> Dict[str, Any]:
+    """
+    Load plugin configuration options in ascending precedence order:
+      1. <plugin_root>/.claude-plugin/plugin.json -> userConfig.<key>.default
+      2. ~/.claude/settings.json -> pluginConfigs["ghidra" | "ghidra@*"].options
+      3. <plugin_root>/config.json
+      4. <plugin_root>/config.local.json
+      5. explicit config_file (e.g. GHIDRA_MCP_CONFIG / --config)
+    """
+    merged: Dict[str, Any] = {}
+
+    manifest = _read_json_dict(plugin_root / ".claude-plugin" / "plugin.json")
+    user_config = manifest.get("userConfig")
+    if isinstance(user_config, dict):
+        for key, spec in user_config.items():
+            if isinstance(spec, dict) and "default" in spec:
+                merged[key] = spec["default"]
+
+    if include_user_settings:
+        settings = _read_json_dict(Path.home() / ".claude" / "settings.json")
+        plugin_configs = settings.get("pluginConfigs")
+        if isinstance(plugin_configs, dict):
+            # Prefer exact/marketplace keys deterministically before inline overrides
+            matching_keys = sorted(
+                k for k in plugin_configs if k == "ghidra" or k.startswith("ghidra@")
+            )
+            for key in matching_keys:
+                entry = plugin_configs.get(key)
+                if isinstance(entry, dict) and isinstance(entry.get("options"), dict):
+                    merged.update(entry["options"])
+
+    for candidate in (plugin_root / "config.json", plugin_root / "config.local.json"):
+        data = _read_json_dict(candidate)
+        if data:
+            merged.update(data)
+
+    if config_file is not None:
+        data = _read_json_dict(config_file)
+        if data:
+            merged.update(data)
+
+    return merged
+
+
+_SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def resolve_data_dir(raw: Optional[Union[str, Path]] = None) -> Path:
+    """
+    Resolve the directory used for disk-spilled dumps and split findings.
+
+    Precedence when `raw` is empty/None:
+      1. CLAUDE_PLUGIN_DATA (Claude Code persistent plugin data directory)
+      2. <system temp dir>/ghidra-mcp
+    """
+    if raw is not None:
+        raw_str = str(raw).strip()
+        if raw_str:
+            return Path(raw_str).expanduser().resolve()
+    plugin_data = os.environ.get("CLAUDE_PLUGIN_DATA")
+    if plugin_data and plugin_data.strip():
+        return Path(plugin_data.strip()).expanduser().resolve()
+    return (Path(tempfile.gettempdir()) / "ghidra-mcp").resolve()
+
+
+def safe_path_segment(value: str, *, fallback: str = "item", max_len: int = 80) -> str:
+    """
+    Convert an arbitrary project/program/function name into a safe single path
+    segment with no traversal sequences and collision resistance when sanitized.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    cleaned = _SAFE_SEGMENT_RE.sub("_", raw).strip("._-")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = fallback
+    needs_hash = cleaned != raw or len(cleaned) > max_len
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip("._-") or fallback
+    if needs_hash:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned}_{digest}"
+    return cleaned
+
+
+def _ensure_within(root: Path, candidate: Path) -> Path:
+    resolved_root = root.resolve()
+    resolved_candidate = candidate.resolve()
+    try:
+        resolved_candidate.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Resolved path '{resolved_candidate}' escapes root '{resolved_root}'"
+        ) from exc
+    return resolved_candidate
+
+
+def _first_env(*names: str) -> Optional[str]:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val.strip() != "":
+            return val
+    return None
+
+
 @dataclass
 class ServerConfig:
     """Runtime configuration for Ghidra MCP Server."""
@@ -104,12 +283,20 @@ class ServerConfig:
     # HMAC secret for MRTR requestState integrity protection
     state_secret: bytes = field(default_factory=lambda: secrets.token_bytes(32))
 
-    # Ghidra paths
+    # Ghidra paths & JVM/program resource management
     ghidra_install: Optional[str] = None
     ghidra_workspace: Optional[str] = None
+    jvm_max_heap: str = "4G"
+    close_programs_on_switch: bool = True
+    max_open_programs: int = 1
     plugin_root: Path = field(
         default_factory=lambda: Path(__file__).resolve().parent.parent.parent
     )
+
+    # Plugin data / temp storage for disk-spilled dumps & split findings
+    data_dir: Optional[Union[str, Path]] = None
+    dump_line_threshold: int = 60
+    dump_char_threshold: int = 4096
 
     # Limits & caching
     default_ttl_ms: int = 60_000
@@ -125,6 +312,54 @@ class ServerConfig:
     website_url: str = "https://github.com/und3rf10w/ai-ghidra-tools"
     repository_url: str = "https://github.com/und3rf10w/ai-ghidra-tools"
     repository_source: str = "github"
+
+    def __post_init__(self) -> None:
+        self.jvm_max_heap = normalize_jvm_max_heap(self.jvm_max_heap, default="4G")
+        self.close_programs_on_switch = parse_bool_option(
+            self.close_programs_on_switch, default=True
+        )
+        self.max_open_programs = parse_positive_int(
+            self.max_open_programs, default=1, name="max_open_programs"
+        )
+        self.data_dir = resolve_data_dir(self.data_dir)
+        self.dump_line_threshold = parse_positive_int(
+            self.dump_line_threshold, default=60, name="dump_line_threshold"
+        )
+        self.dump_char_threshold = parse_positive_int(
+            self.dump_char_threshold, default=4096, name="dump_char_threshold"
+        )
+
+    @property
+    def resolved_data_dir(self) -> Path:
+        return resolve_data_dir(self.data_dir)
+
+    @property
+    def dumps_root(self) -> Path:
+        return self.resolved_data_dir / "dumps"
+
+    @property
+    def findings_root(self) -> Path:
+        return self.resolved_data_dir / "findings"
+
+    def program_dumps_dir(self, project: str, program: str) -> Path:
+        candidate = (
+            self.dumps_root
+            / safe_path_segment(project, fallback="project")
+            / safe_path_segment(program, fallback="program")
+        )
+        return _ensure_within(self.dumps_root, candidate)
+
+    def program_findings_dir(self, project: str, program: str) -> Path:
+        candidate = (
+            self.findings_root
+            / safe_path_segment(project, fallback="project")
+            / safe_path_segment(program, fallback="program")
+        )
+        return _ensure_within(self.findings_root, candidate)
+
+    @property
+    def jvm_heap_arg(self) -> str:
+        return f"-Xmx{self.jvm_max_heap}"
 
     @property
     def canonical_base_url(self) -> str:
@@ -159,7 +394,92 @@ class ServerConfig:
         return self.plugin_root / "skills"
 
     @classmethod
-    def from_env(cls) -> "ServerConfig":
+    def from_env(
+        cls,
+        *,
+        plugin_root: Optional[Path] = None,
+        config_file: Optional[Path] = None,
+        include_user_settings: bool = True,
+    ) -> "ServerConfig":
+        resolved_root = (
+            Path(plugin_root).expanduser().resolve()
+            if plugin_root is not None
+            else Path(__file__).resolve().parent.parent.parent
+        )
+        env_cfg_path = os.environ.get("GHIDRA_MCP_CONFIG")
+        resolved_cfg_file = (
+            Path(config_file).expanduser()
+            if config_file is not None
+            else (Path(env_cfg_path).expanduser() if env_cfg_path else None)
+        )
+        plugin_opts = load_plugin_config_options(
+            resolved_root,
+            config_file=resolved_cfg_file,
+            include_user_settings=include_user_settings,
+        )
+
+        jvm_heap_raw = _first_env(
+            "GHIDRA_MCP_JVM_MAX_HEAP",
+            "GHIDRA_HEADLESS_MAXMEM",
+            "CLAUDE_PLUGIN_OPTION_JVM_MAX_HEAP",
+        )
+        if jvm_heap_raw is None:
+            jvm_heap_raw = plugin_opts.get("jvm_max_heap")
+        jvm_max_heap = normalize_jvm_max_heap(jvm_heap_raw, default="4G")
+
+        close_on_switch_raw: Any = _first_env(
+            "GHIDRA_MCP_CLOSE_PROGRAMS_ON_SWITCH",
+            "CLAUDE_PLUGIN_OPTION_CLOSE_PROGRAMS_ON_SWITCH",
+        )
+        if close_on_switch_raw is None:
+            close_on_switch_raw = plugin_opts.get("close_programs_on_switch")
+        close_programs_on_switch = parse_bool_option(close_on_switch_raw, default=True)
+
+        max_open_raw: Any = _first_env(
+            "GHIDRA_MCP_MAX_OPEN_PROGRAMS",
+            "CLAUDE_PLUGIN_OPTION_MAX_OPEN_PROGRAMS",
+        )
+        if max_open_raw is None:
+            max_open_raw = plugin_opts.get("max_open_programs")
+        max_open_programs = parse_positive_int(
+            max_open_raw, default=1, name="max_open_programs"
+        )
+
+        # Data directory precedence:
+        # 1. Explicit env override (GHIDRA_MCP_DATA_DIR / CLAUDE_PLUGIN_OPTION_DATA_DIR)
+        # 2. Explicit non-empty plugin config option (data_dir)
+        # 3. CLAUDE_PLUGIN_DATA (Claude Code plugin data directory)
+        # 4. <system temp>/ghidra-mcp
+        data_dir_raw: Any = _first_env(
+            "GHIDRA_MCP_DATA_DIR",
+            "CLAUDE_PLUGIN_OPTION_DATA_DIR",
+        )
+        if data_dir_raw is None:
+            cfg_data_dir = plugin_opts.get("data_dir")
+            if isinstance(cfg_data_dir, str) and cfg_data_dir.strip():
+                data_dir_raw = cfg_data_dir.strip()
+        resolved_data_dir = resolve_data_dir(data_dir_raw)
+
+        dump_line_raw: Any = _first_env(
+            "GHIDRA_MCP_DUMP_LINE_THRESHOLD",
+            "CLAUDE_PLUGIN_OPTION_DUMP_LINE_THRESHOLD",
+        )
+        if dump_line_raw is None:
+            dump_line_raw = plugin_opts.get("dump_line_threshold")
+        dump_line_threshold = parse_positive_int(
+            dump_line_raw, default=60, name="dump_line_threshold"
+        )
+
+        dump_char_raw: Any = _first_env(
+            "GHIDRA_MCP_DUMP_CHAR_THRESHOLD",
+            "CLAUDE_PLUGIN_OPTION_DUMP_CHAR_THRESHOLD",
+        )
+        if dump_char_raw is None:
+            dump_char_raw = plugin_opts.get("dump_char_threshold")
+        dump_char_threshold = parse_positive_int(
+            dump_char_raw, default=4096, name="dump_char_threshold"
+        )
+
         state_secret_raw = os.environ.get("GHIDRA_MCP_STATE_SECRET")
         state_secret = (
             state_secret_raw.encode("utf-8")
@@ -192,6 +512,13 @@ class ServerConfig:
             state_secret=state_secret,
             ghidra_install=os.environ.get("GHIDRA_INSTALL"),
             ghidra_workspace=os.environ.get("GHIDRA_WORKSPACE"),
+            jvm_max_heap=jvm_max_heap,
+            close_programs_on_switch=close_programs_on_switch,
+            max_open_programs=max_open_programs,
+            plugin_root=resolved_root,
+            data_dir=resolved_data_dir,
+            dump_line_threshold=dump_line_threshold,
+            dump_char_threshold=dump_char_threshold,
             allow_insecure_local_webhooks=(
                 os.environ.get("GHIDRA_MCP_ALLOW_LOCAL_WEBHOOKS", "false").lower()
                 in ("1", "true", "yes")

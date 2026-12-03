@@ -1,6 +1,6 @@
 {
   "name": "ghidra",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Ghidra reverse engineering MCP 2026-07-28 Streamable HTTP server with MCP Apps, Tasks, Skills, Events, Server Card, and OAuth 2.1",
   "author": {
     "name": "und3rf10w"
@@ -14,5 +14,43 @@
     "reverse-engineering",
     "decompiler",
     "binary-analysis"
-  ]
+  ],
+  "userConfig": {
+    "jvm_max_heap": {
+      "type": "string",
+      "title": "Ghidra JVM max heap (-Xmx)",
+      "description": "Maximum Java heap size for Ghidra headless runs (e.g., '4G', '6G', '8g', or '-Xmx8g').",
+      "default": "4G"
+    },
+    "close_programs_on_switch": {
+      "type": "boolean",
+      "title": "Close programs on binary switch",
+      "description": "Close/release previously open programs when switching binaries instead of keeping every analyzed binary pinned open.",
+      "default": true
+    },
+    "max_open_programs": {
+      "type": "number",
+      "title": "Max open programs",
+      "description": "Maximum number of Ghidra programs (and concurrent headless JVM slots) allowed open at once (minimum 1).",
+      "default": 1
+    },
+    "data_dir": {
+      "type": "string",
+      "title": "Plugin data / temp directory",
+      "description": "Directory for disassembly/code dumps and split per-topic findings. Empty string uses CLAUDE_PLUGIN_DATA when set, otherwise '<system temp>/ghidra-mcp'.",
+      "default": ""
+    },
+    "dump_line_threshold": {
+      "type": "number",
+      "title": "Auto-spill dump line threshold",
+      "description": "Line/instruction count above which inspect_code automatically writes disassembly, decompilation, or CFG dumps to disk instead of returning them inline.",
+      "default": 60
+    },
+    "dump_char_threshold": {
+      "type": "number",
+      "title": "Auto-spill dump character threshold",
+      "description": "Character length above which inspect_code automatically writes dumps to disk instead of returning them inline.",
+      "default": 4096
+    }
+  }
 }

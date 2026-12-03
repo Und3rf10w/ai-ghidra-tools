@@ -495,7 +495,9 @@ class ResourceAndPromptService:
             text = (
                 f"Perform a vulnerability audit on `{pid}` (focus: {focus}). "
                 "Load the `skill://vulnerability-hunting/SKILL.md` methodology first, then inspect imports for dangerous sinks, "
-                "trace incoming xrefs via `trace_references`, decompile only reachable callers via `inspect_code`, "
+                "trace incoming xrefs via `trace_references`, decompile only reachable callers via `inspect_code` "
+                "(write large disassembly/code dumps to disk with `output_mode='file'` and grep them instead of loading full dumps), "
+                "store session notes under `findings_dir` as a compact `index.md` plus per-topic `topics/<topic>.md` files, "
                 "and report confirmed issues with exact addresses, evidence, and severity."
             )
         else:
@@ -503,7 +505,9 @@ class ResourceAndPromptService:
             text = (
                 f"Triage `{binary_path}` following `skill://malware-triage/SKILL.md`. "
                 "Start with `analyze_binary(analysis_mode='minimal')`, inspect memory permissions and imports, "
-                "search paginated strings for IOCs/C2 indicators, and safely emulate any isolated deobfuscation routine with `emulate_function`."
+                "search paginated strings for IOCs/C2 indicators, dump large disassembly/stub listings to `dumps_dir` "
+                "(`output_mode='file'`) and grep them, keep notes split under `findings_dir/index.md` + `topics/<topic>.md`, "
+                "and safely emulate any isolated deobfuscation routine with `emulate_function`."
             )
 
         return complete_result(

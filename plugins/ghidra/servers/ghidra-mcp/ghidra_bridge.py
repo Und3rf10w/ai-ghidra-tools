@@ -14,14 +14,21 @@ Enhancements over v1:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import platform
 import re
+import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from weakref import WeakKeyDictionary
+
+from config import normalize_jvm_max_heap, parse_bool_option, parse_positive_int
 
 
 class GhidraError(Exception):
@@ -82,6 +89,9 @@ class GhidraBridge:
         workspace: Optional[str] = None,
         *,
         require_install: bool = True,
+        max_memory: Optional[str] = None,
+        close_programs_on_switch: Optional[bool] = None,
+        max_open_programs: Optional[int] = None,
     ):
         ghidra_install = ghidra_install or os.environ.get(
             "GHIDRA_INSTALL",
@@ -97,7 +107,47 @@ class GhidraBridge:
 
         self.analyze_headless = self._resolve_analyze_headless(self.ghidra_path)
         self.script_dir = Path(__file__).resolve().parent.parent.parent / "ghidra_scripts"
-        self.max_memory = os.environ.get("GHIDRA_HEADLESS_MAXMEM", "4G")
+
+        raw_mem = (
+            max_memory
+            if max_memory is not None
+            else (
+                os.environ.get("GHIDRA_MCP_JVM_MAX_HEAP")
+                or os.environ.get("GHIDRA_HEADLESS_MAXMEM")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_JVM_MAX_HEAP")
+                or "4G"
+            )
+        )
+        self.max_memory = normalize_jvm_max_heap(raw_mem, default="4G")
+
+        raw_close = (
+            close_programs_on_switch
+            if close_programs_on_switch is not None
+            else (
+                os.environ.get("GHIDRA_MCP_CLOSE_PROGRAMS_ON_SWITCH")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_CLOSE_PROGRAMS_ON_SWITCH")
+            )
+        )
+        self.close_programs_on_switch = parse_bool_option(raw_close, default=True)
+
+        raw_max_open = (
+            max_open_programs
+            if max_open_programs is not None
+            else (
+                os.environ.get("GHIDRA_MCP_MAX_OPEN_PROGRAMS")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_MAX_OPEN_PROGRAMS")
+            )
+        )
+        self.max_open_programs = parse_positive_int(
+            raw_max_open, default=1, name="max_open_programs"
+        )
+
+        # Open-program LRU registry & active subprocess tracking
+        self._state_lock = threading.Lock()
+        self._open_programs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._active_procs: Dict[str, Set[Any]] = {}
+        self._loop_semaphores: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = WeakKeyDictionary()
+        self._loop_project_locks: "WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = WeakKeyDictionary()
 
         self.projects_dir = self.workspace / "projects"
         self.temp_dir = self.workspace / "temp"
@@ -111,6 +161,263 @@ class GhidraBridge:
                 f"Ghidra analyzeHeadless not found at {self.analyze_headless}. "
                 "Please set GHIDRA_INSTALL to your Ghidra installation directory."
             )
+
+    @property
+    def jvm_heap_arg(self) -> str:
+        """Return the JVM -Xmx flag corresponding to max_memory (e.g. '-Xmx8g')."""
+        return f"-Xmx{self.max_memory}"
+
+    def _get_async_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        sem = self._loop_semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(self.max_open_programs)
+            self._loop_semaphores[loop] = sem
+        return sem
+
+    def _get_project_lock(self, project_name: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        locks = self._loop_project_locks.get(loop)
+        if locks is None:
+            locks = {}
+            self._loop_project_locks[loop] = locks
+        lock = locks.get(project_name)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[project_name] = lock
+        return lock
+
+    @staticmethod
+    def _terminate_process_tree(proc: Any) -> None:
+        """Terminate a subprocess and any child JVM/decompiler processes."""
+        if proc is None:
+            return
+        if getattr(proc, "returncode", None) is not None:
+            return
+        pid = getattr(proc, "pid", None)
+        if pid is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return
+
+        if platform.system() == "Windows":
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        else:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _cleanup_project_locks(self, project_name: str) -> None:
+        """Remove stale Ghidra project lock files when a program is closed and idle."""
+        for suffix in (".lock", ".lock~"):
+            lock_path = self.projects_dir / f"{project_name}{suffix}"
+            if lock_path.exists():
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+
+    def get_open_programs(self) -> List[str]:
+        """Return currently tracked open program_ids in LRU -> MRU order."""
+        with self._state_lock:
+            return list(self._open_programs.keys())
+
+    def get_runtime_status(self) -> Dict[str, Any]:
+        """Return JVM heap cap, program-switching config, and open program state."""
+        with self._state_lock:
+            open_programs = list(self._open_programs.keys())
+            active_processes = sum(len(procs) for procs in self._active_procs.values())
+        return {
+            "jvm_max_heap": self.max_memory,
+            "jvm_heap_arg": self.jvm_heap_arg,
+            "close_programs_on_switch": self.close_programs_on_switch,
+            "max_open_programs": self.max_open_programs,
+            "open_programs": open_programs,
+            "open_program_count": len(open_programs),
+            "active_processes": active_processes,
+        }
+
+    def _select_evictions_locked(self, program_id: str) -> List[str]:
+        """Determine which open program_ids must be closed before activating program_id."""
+        if program_id in self._open_programs:
+            self._open_programs.move_to_end(program_id)
+            self._open_programs[program_id]["last_used"] = time.monotonic()
+            return []
+
+        if len(self._open_programs) < self.max_open_programs:
+            return []
+
+        if not self.close_programs_on_switch:
+            open_list = ", ".join(self._open_programs.keys())
+            raise GhidraError(
+                f"Maximum open programs limit ({self.max_open_programs}) reached "
+                f"(currently open: [{open_list}]). Close an open program, enable "
+                "close_programs_on_switch, or increase max_open_programs."
+            )
+
+        evict_count = len(self._open_programs) - self.max_open_programs + 1
+        return list(self._open_programs.keys())[:evict_count]
+
+    def _register_open_program_locked(self, program_id: str) -> None:
+        now = time.monotonic()
+        if program_id in self._open_programs:
+            self._open_programs.move_to_end(program_id)
+            self._open_programs[program_id]["last_used"] = now
+            return
+        project_name, program_name = parse_program_id(program_id)
+        self._open_programs[program_id] = {
+            "program_id": program_id,
+            "project_name": project_name,
+            "program_name": program_name,
+            "opened_at": now,
+            "last_used": now,
+        }
+
+    def close_program(self, program_id: str) -> Dict[str, Any]:
+        """Close/release an open program slot and terminate any active subprocesses for it."""
+        procs_to_kill: List[Any] = []
+        project_name: Optional[str] = None
+        should_clean_lock = False
+        existed = False
+
+        with self._state_lock:
+            entry = self._open_programs.pop(program_id, None)
+            if entry is not None:
+                existed = True
+                project_name = entry.get("project_name")
+            procs = self._active_procs.pop(program_id, set())
+            if procs:
+                procs_to_kill = list(procs)
+            if project_name is None and "/" in program_id:
+                project_name = program_id.split("/", 1)[0]
+            if project_name is not None:
+                still_used = any(
+                    e.get("project_name") == project_name
+                    for e in self._open_programs.values()
+                )
+                should_clean_lock = not still_used
+
+        terminated = 0
+        for proc in procs_to_kill:
+            self._terminate_process_tree(proc)
+            terminated += 1
+
+        if should_clean_lock and project_name:
+            self._cleanup_project_locks(project_name)
+
+        return {
+            "program_id": program_id,
+            "closed": existed or terminated > 0,
+            "terminated_processes": terminated,
+            "open_programs": self.get_open_programs(),
+        }
+
+    async def close_program_async(self, program_id: str) -> Dict[str, Any]:
+        """Async variant of close_program that awaits terminated asyncio subprocesses."""
+        procs_to_kill: List[Any] = []
+        project_name: Optional[str] = None
+        should_clean_lock = False
+        existed = False
+
+        with self._state_lock:
+            entry = self._open_programs.pop(program_id, None)
+            if entry is not None:
+                existed = True
+                project_name = entry.get("project_name")
+            procs = self._active_procs.pop(program_id, set())
+            if procs:
+                procs_to_kill = list(procs)
+            if project_name is None and "/" in program_id:
+                project_name = program_id.split("/", 1)[0]
+            if project_name is not None:
+                still_used = any(
+                    e.get("project_name") == project_name
+                    for e in self._open_programs.values()
+                )
+                should_clean_lock = not still_used
+
+        terminated = 0
+        for proc in procs_to_kill:
+            self._terminate_process_tree(proc)
+            if hasattr(proc, "wait") and asyncio.iscoroutinefunction(proc.wait):
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except Exception:
+                    pass
+            terminated += 1
+
+        if should_clean_lock and project_name:
+            self._cleanup_project_locks(project_name)
+
+        return {
+            "program_id": program_id,
+            "closed": existed or terminated > 0,
+            "terminated_processes": terminated,
+            "open_programs": self.get_open_programs(),
+        }
+
+    def close_all_programs(self) -> List[Dict[str, Any]]:
+        """Close all open programs and terminate any active subprocesses."""
+        with self._state_lock:
+            pids = list(set(self._open_programs.keys()) | set(self._active_procs.keys()))
+        return [self.close_program(pid) for pid in pids]
+
+    async def close_all_programs_async(self) -> List[Dict[str, Any]]:
+        """Async variant of close_all_programs for clean server shutdown."""
+        with self._state_lock:
+            pids = list(set(self._open_programs.keys()) | set(self._active_procs.keys()))
+        results = []
+        for pid in pids:
+            results.append(await self.close_program_async(pid))
+        return results
+
+    def activate_program(self, program_id: str) -> List[str]:
+        """
+        Mark program_id as active, closing/evicting LRU programs if switching
+        exceeds max_open_programs (when close_programs_on_switch is enabled).
+        Returns the list of evicted program_ids.
+        """
+        with self._state_lock:
+            to_evict = self._select_evictions_locked(program_id)
+
+        evicted: List[str] = []
+        for old_pid in to_evict:
+            self.close_program(old_pid)
+            evicted.append(old_pid)
+
+        with self._state_lock:
+            self._register_open_program_locked(program_id)
+        return evicted
+
+    async def activate_program_async(self, program_id: str) -> List[str]:
+        """Async variant of activate_program."""
+        with self._state_lock:
+            to_evict = self._select_evictions_locked(program_id)
+
+        evicted: List[str] = []
+        for old_pid in to_evict:
+            await self.close_program_async(old_pid)
+            evicted.append(old_pid)
+
+        with self._state_lock:
+            self._register_open_program_locked(program_id)
+        return evicted
 
     @staticmethod
     def _resolve_analyze_headless(ghidra_path: Path) -> Path:
@@ -215,9 +522,26 @@ class GhidraBridge:
     def _build_env(self, env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         run_env = os.environ.copy()
         run_env["GHIDRA_HEADLESS_MAXMEM"] = self.max_memory
+        run_env["GHIDRA_MAXMEM"] = self.max_memory
         if env:
             run_env.update(env)
         return run_env
+
+    def _track_proc(self, program_id: Optional[str], proc: Any) -> None:
+        if not program_id:
+            return
+        with self._state_lock:
+            self._active_procs.setdefault(program_id, set()).add(proc)
+
+    def _untrack_proc(self, program_id: Optional[str], proc: Any) -> None:
+        if not program_id:
+            return
+        with self._state_lock:
+            procs = self._active_procs.get(program_id)
+            if procs is not None:
+                procs.discard(proc)
+                if not procs:
+                    self._active_procs.pop(program_id, None)
 
     def _run_headless(
         self,
@@ -226,21 +550,41 @@ class GhidraBridge:
         args: List[str],
         timeout: int = 300,
         env: Optional[Dict[str, str]] = None,
+        program_id: Optional[str] = None,
     ) -> subprocess.CompletedProcess:
         self._ensure_installed()
         cmd = [str(self.analyze_headless), str(project_dir), project_name] + args
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "env": self._build_env(env),
+        }
+        if platform.system() != "Windows":
+            popen_kwargs["start_new_session"] = True
         try:
-            return subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=self._build_env(env),
-            )
-        except subprocess.TimeoutExpired:
-            raise GhidraTimeoutError(f"Operation timed out after {timeout} seconds")
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as exc:
             raise GhidraError(f"Failed to execute analyzeHeadless: {exc}")
+
+        self._track_proc(program_id, proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(
+                cmd, proc.returncode, stdout=stdout, stderr=stderr
+            )
+        except subprocess.TimeoutExpired:
+            self._terminate_process_tree(proc)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            raise GhidraTimeoutError(f"Operation timed out after {timeout} seconds")
+        except Exception as exc:
+            self._terminate_process_tree(proc)
+            raise GhidraError(f"Failed to execute analyzeHeadless: {exc}")
+        finally:
+            self._untrack_proc(program_id, proc)
 
     async def _run_headless_async(
         self,
@@ -249,32 +593,42 @@ class GhidraBridge:
         args: List[str],
         timeout: int = 300,
         env: Optional[Dict[str, str]] = None,
+        program_id: Optional[str] = None,
     ) -> Tuple[int, str, str]:
         self._ensure_installed()
         cmd = [str(self.analyze_headless), str(project_dir), project_name] + args
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self._build_env(env),
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout
+        exec_kwargs: Dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": self._build_env(env),
+        }
+        if platform.system() != "Windows":
+            exec_kwargs["start_new_session"] = True
+
+        sem = self._get_async_semaphore()
+        proj_lock = self._get_project_lock(project_name)
+        async with sem, proj_lock:
+            proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
+            self._track_proc(program_id, proc)
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                self._terminate_process_tree(proc)
+                await proc.wait()
+                raise GhidraTimeoutError(f"Operation timed out after {timeout} seconds")
+            except asyncio.CancelledError:
+                self._terminate_process_tree(proc)
+                await proc.wait()
+                raise
+            finally:
+                self._untrack_proc(program_id, proc)
+            return (
+                proc.returncode if proc.returncode is not None else -1,
+                stdout_b.decode("utf-8", errors="replace"),
+                stderr_b.decode("utf-8", errors="replace"),
             )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise GhidraTimeoutError(f"Operation timed out after {timeout} seconds")
-        except asyncio.CancelledError:
-            proc.kill()
-            await proc.wait()
-            raise
-        return (
-            proc.returncode if proc.returncode is not None else -1,
-            stdout_b.decode("utf-8", errors="replace"),
-            stderr_b.decode("utf-8", errors="replace"),
-        )
 
     def _get_binary_hash(self, binary_path: Path) -> str:
         sha256 = hashlib.sha256()
@@ -314,7 +668,10 @@ class GhidraBridge:
 
         project_dir = self.projects_dir
         program_name = binary.name
+        program_id = make_program_id(project_name, program_name)
         gpr_file = project_dir / f"{project_name}.gpr"
+
+        self.activate_program(program_id)
 
         if gpr_file.exists() and not force:
             try:
@@ -322,7 +679,7 @@ class GhidraBridge:
                 if data.get("status") == "success":
                     data["project_name"] = project_name
                     data["project_dir"] = str(project_dir)
-                    data["program_id"] = make_program_id(project_name, program_name)
+                    data["program_id"] = program_id
                     data["cached"] = True
                     self._save_program_metadata(project_name, program_name, data)
                     return data
@@ -338,7 +695,9 @@ class GhidraBridge:
         if gpr_file.exists():
             args.append("-overwrite")
 
-        result = self._run_headless(project_dir, project_name, args, timeout=timeout)
+        result = self._run_headless(
+            project_dir, project_name, args, timeout=timeout, program_id=program_id
+        )
         if result.returncode != 0 and "ERROR" in result.stderr:
             return {
                 "status": "error",
@@ -371,8 +730,16 @@ class GhidraBridge:
         timeout: int = 300,
         read_only: bool = True,
     ) -> Dict[str, Any]:
+        program_id = make_program_id(project_name, program_name)
+        self.activate_program(program_id)
         args = self._build_script_args(program_name, script_name, script_args, read_only)
-        result = self._run_headless(self.projects_dir, project_name, args, timeout=timeout)
+        result = self._run_headless(
+            self.projects_dir,
+            project_name,
+            args,
+            timeout=timeout,
+            program_id=program_id,
+        )
         return self._handle_script_result(result.returncode, result.stdout, result.stderr)
 
     def _build_script_args(
@@ -437,7 +804,10 @@ class GhidraBridge:
 
         project_dir = self.projects_dir
         program_name = binary.name
+        program_id = make_program_id(project_name, program_name)
         gpr_file = project_dir / f"{project_name}.gpr"
+
+        await self.activate_program_async(program_id)
 
         if gpr_file.exists() and not force:
             if on_progress:
@@ -449,7 +819,7 @@ class GhidraBridge:
                 if data.get("status") == "success":
                     data["project_name"] = project_name
                     data["project_dir"] = str(project_dir)
-                    data["program_id"] = make_program_id(project_name, program_name)
+                    data["program_id"] = program_id
                     data["cached"] = True
                     self._save_program_metadata(project_name, program_name, data)
                     if on_progress:
@@ -473,7 +843,7 @@ class GhidraBridge:
             args.append("-overwrite")
 
         rc, stdout, stderr = await self._run_headless_async(
-            project_dir, project_name, args, timeout=timeout
+            project_dir, project_name, args, timeout=timeout, program_id=program_id
         )
         if rc != 0 and "ERROR" in stderr:
             return {
@@ -510,9 +880,15 @@ class GhidraBridge:
         timeout: int = 300,
         read_only: bool = True,
     ) -> Dict[str, Any]:
+        program_id = make_program_id(project_name, program_name)
+        await self.activate_program_async(program_id)
         args = self._build_script_args(program_name, script_name, script_args, read_only)
         rc, stdout, stderr = await self._run_headless_async(
-            self.projects_dir, project_name, args, timeout=timeout
+            self.projects_dir,
+            project_name,
+            args,
+            timeout=timeout,
+            program_id=program_id,
         )
         return self._handle_script_result(rc, stdout, stderr)
 

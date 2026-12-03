@@ -59,6 +59,9 @@ from config import (
     SERVER_VERSION,
     SUPPORTED_VERSIONS,
     ServerConfig,
+    normalize_jvm_max_heap,
+    parse_positive_int,
+    resolve_data_dir,
 )
 from events import EventBus
 from ghidra_bridge import GhidraBridge
@@ -92,11 +95,15 @@ from tools import ToolService
 SERVER_INSTRUCTIONS = (
     "Ghidra Reverse Engineering MCP Server (2026-07-28). "
     "Start with `analyze_binary` (or `inspect_program(view='projects')` / `ghidra://projects`) "
-    "to obtain a stateless `program_id` ('<project>/<program>'). "
-    "Use `inspect_program` for paginated catalogs, `inspect_code` for decompilation/disassembly/CFG, "
-    "`trace_references` for xrefs/call graphs, `search_binary` for paginated strings/bytes/data, "
-    "`annotate_program` for batched renames/comments/signatures, `emulate_function` for P-code emulation, "
-    "and `patch_bytes` for destructive patches. Load `skills/list` for RE playbooks."
+    "to obtain a stateless `program_id` ('<project>/<program>'), plus `dumps_dir` and `findings_dir` "
+    "under the plugin data/temp directory. "
+    "Use `inspect_program` for paginated catalogs, `inspect_code` for decompilation/disassembly/CFG "
+    "(large dumps auto-spill to `dumps_dir`, or pass `output_mode='file'`, then Grep/Read slices instead of "
+    "pulling full dumps into context), `trace_references` for xrefs/call graphs, `search_binary` for "
+    "paginated strings/bytes/data, `annotate_program` for batched renames/comments/signatures, "
+    "`emulate_function` for P-code emulation, and `patch_bytes` for destructive patches. "
+    "Keep session findings under `findings_dir` split into a compact `index.md` plus focused "
+    "`topics/<topic>.md` files instead of one monolithic findings file. Load `skills/list` for RE playbooks."
 )
 
 
@@ -142,6 +149,9 @@ class GhidraMCPServer:
                 ghidra_install=self.config.ghidra_install,
                 workspace=self.config.ghidra_workspace,
                 require_install=False,
+                max_memory=self.config.jvm_max_heap,
+                close_programs_on_switch=self.config.close_programs_on_switch,
+                max_open_programs=self.config.max_open_programs,
             )
         return self._bridge
 
@@ -317,6 +327,10 @@ class GhidraMCPServer:
                 yield
             finally:
                 await self.tasks.shutdown()
+                if self._bridge is not None:
+                    close_all = getattr(self._bridge, "close_all_programs_async", None)
+                    if callable(close_all):
+                        await close_all()
 
         return Starlette(routes=routes, lifespan=_lifespan)
 
@@ -325,12 +339,37 @@ class GhidraMCPServer:
         return f"{request.url.scheme}://{request.url.netloc}"
 
     async def _http_health(self, request: Request) -> Response:
+        ghidra_status: Dict[str, Any] = {
+            "jvmMaxHeap": self.config.jvm_max_heap,
+            "jvmHeapArg": self.config.jvm_heap_arg,
+            "closeProgramsOnSwitch": self.config.close_programs_on_switch,
+            "maxOpenPrograms": self.config.max_open_programs,
+            "dataDir": str(self.config.resolved_data_dir),
+            "dumpsDir": str(self.config.dumps_root),
+            "findingsDir": str(self.config.findings_root),
+            "dumpLineThreshold": self.config.dump_line_threshold,
+            "dumpCharThreshold": self.config.dump_char_threshold,
+            "openPrograms": [],
+            "openProgramCount": 0,
+        }
+        if self._bridge is not None:
+            status_fn = getattr(self._bridge, "get_runtime_status", None)
+            if callable(status_fn):
+                st = status_fn()
+                ghidra_status.update(
+                    {
+                        "openPrograms": st.get("open_programs", []),
+                        "openProgramCount": st.get("open_program_count", 0),
+                        "activeProcesses": st.get("active_processes", 0),
+                    }
+                )
         return JSONResponse(
             {
                 "status": "ok",
                 "server": SERVER_NAME,
                 "version": SERVER_VERSION,
                 "protocolVersion": PROTOCOL_VERSION,
+                "ghidra": ghidra_status,
             }
         )
 
@@ -684,9 +723,58 @@ def main() -> None:
         action="store_true",
         help="Expose local RFC 8414 /.well-known/oauth-authorization-server metadata",
     )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to JSON plugin config file (overrides plugin config.local.json)",
+    )
+    parser.add_argument(
+        "--jvm-max-heap",
+        "--max-memory",
+        dest="jvm_max_heap",
+        default=None,
+        help="Cap Ghidra JVM max heap (e.g. '6G', '8g', or '-Xmx8g')",
+    )
+    parser.add_argument(
+        "--close-programs-on-switch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Close/release LRU open programs when switching binaries",
+    )
+    parser.add_argument(
+        "--max-open-programs",
+        type=int,
+        default=None,
+        help="Maximum number of Ghidra programs allowed open at once (>= 1)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Directory for code dumps and split findings (defaults to CLAUDE_PLUGIN_DATA or '<temp>/ghidra-mcp')",
+    )
+    parser.add_argument(
+        "--dump-line-threshold",
+        type=int,
+        default=None,
+        help="Auto-spill line/instruction threshold for inspect_code dumps (default: 60)",
+    )
+    parser.add_argument(
+        "--dump-char-threshold",
+        type=int,
+        default=None,
+        help="Auto-spill character threshold for inspect_code dumps (default: 4096)",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=["critical", "error", "warning", "info", "debug", "trace"],
+        default="info",
+        help="Uvicorn log level (default: info)",
+    )
     args = parser.parse_args()
 
-    cfg = ServerConfig.from_env()
+    cfg = ServerConfig.from_env(
+        config_file=Path(args.config).expanduser() if args.config else None
+    )
     if args.host:
         cfg.host = args.host
     if args.port:
@@ -695,11 +783,29 @@ def main() -> None:
         cfg.auth_mode = args.auth_mode
     if args.dev_oauth_metadata:
         cfg.enable_dev_oauth_metadata = True
+    if args.jvm_max_heap is not None:
+        cfg.jvm_max_heap = normalize_jvm_max_heap(args.jvm_max_heap)
+    if args.close_programs_on_switch is not None:
+        cfg.close_programs_on_switch = bool(args.close_programs_on_switch)
+    if args.max_open_programs is not None:
+        cfg.max_open_programs = parse_positive_int(
+            args.max_open_programs, 1, name="max_open_programs"
+        )
+    if args.data_dir is not None:
+        cfg.data_dir = resolve_data_dir(args.data_dir)
+    if args.dump_line_threshold is not None:
+        cfg.dump_line_threshold = parse_positive_int(
+            args.dump_line_threshold, 60, name="dump_line_threshold"
+        )
+    if args.dump_char_threshold is not None:
+        cfg.dump_char_threshold = parse_positive_int(
+            args.dump_char_threshold, 4096, name="dump_char_threshold"
+        )
 
     import uvicorn
 
     asgi = create_app(cfg)
-    uvicorn.run(asgi, host=cfg.host, port=cfg.port, log_level="info")
+    uvicorn.run(asgi, host=cfg.host, port=cfg.port, log_level=args.log_level)
 
 
 if __name__ == "__main__":

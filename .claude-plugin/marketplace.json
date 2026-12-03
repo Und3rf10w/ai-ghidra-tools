@@ -6,12 +6,12 @@
   },
   "metadata": {
     "description": "Ghidra reverse engineering MCP 2026-07-28 Streamable HTTP server and plugin for Claude Code",
-    "version": "2.0.0"
+    "version": "2.0.1"
   },
   "plugins": [
     {
       "name": "ghidra",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "source": "./plugins/ghidra",
       "description": "Ghidra MCP 2026-07-28 Streamable HTTP server with MCP Apps, Tasks, Skills, Events, Server Card, and OAuth 2.1"
     }

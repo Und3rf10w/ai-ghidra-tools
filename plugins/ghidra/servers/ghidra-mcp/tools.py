@@ -17,6 +17,7 @@ Design principles:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -26,7 +27,7 @@ from apps import (
     UI_CODE_VIEWER_URI,
     ui_tool_meta,
 )
-from config import EXT_TASKS, ServerConfig
+from config import EXT_TASKS, ServerConfig, safe_path_segment
 from events import EventBus
 from ghidra_bridge import GhidraBridge, GhidraError, make_program_id, parse_program_id
 from protocol import (
@@ -169,6 +170,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "function_count": {"type": "integer"},
                 "cached": {"type": "boolean"},
                 "memory_blocks": {"type": "array", "items": {"type": "object"}},
+                "dumps_dir": {"type": "string"},
+                "findings_dir": {"type": "string"},
+                "findings_index": {"type": "string"},
                 "error": {"type": "string"},
             },
         },
@@ -264,7 +268,9 @@ TOOLS: List[Dict[str, Any]] = [
         "title": "Inspect Decompilation, Disassembly & CFG",
         "description": (
             "Decompile a function to C pseudocode, disassemble instructions, or extract "
-            "its control-flow graph (basic blocks + edges). Opens interactive Code/CFG Studio in MCP Apps."
+            "its control-flow graph (basic blocks + edges). Large outputs (or output_mode='file') "
+            "write to the plugin data/temp dumps directory and return the file path + preview for Grep. "
+            "Opens interactive Code/CFG Studio in MCP Apps."
         ),
         "inputSchema": {
             "$schema": JSON_SCHEMA_2020_12,
@@ -290,7 +296,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "max_instructions": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 500,
+                    "maximum": 5000,
                     "default": 80,
                 },
                 "include_locals": {
@@ -302,6 +308,15 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Include full per-block instruction listings in CFG (false saves tokens).",
+                },
+                "output_mode": {
+                    "type": "string",
+                    "enum": ["auto", "file", "inline"],
+                    "default": "auto",
+                    "description": (
+                        "'auto' writes large dumps to disk (plugin data/temp dir) and returns the path + preview "
+                        "to Grep; 'file' always writes to disk; 'inline' forces full inline output."
+                    ),
                 },
             },
             "additionalProperties": False,
@@ -318,6 +333,10 @@ TOOLS: List[Dict[str, Any]] = [
                 "decompile": {"type": "object"},
                 "disassembly": {"type": "object"},
                 "cfg": {"type": "object"},
+                "dump_paths": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
                 "error": {"type": "string"},
             },
         },
@@ -830,6 +849,125 @@ class ToolService:
         return result
 
     # ------------------------------------------------------------------
+    # Plugin data / temp directory helpers (disk dumps & split findings)
+    # ------------------------------------------------------------------
+
+    def _ensure_program_workspace(
+        self,
+        project: str,
+        program: str,
+        metadata: Dict[str, Any],
+    ) -> Tuple[str, str, str]:
+        """
+        Ensure per-program dumps/ and findings/ (index.md + topics/) directories
+        exist under the configured plugin data or temp directory.
+        Never overwrites an existing findings index.
+        """
+        dumps_dir = self.config.program_dumps_dir(project, program)
+        findings_dir = self.config.program_findings_dir(project, program)
+        topics_dir = findings_dir / "topics"
+        findings_index = findings_dir / "index.md"
+
+        try:
+            dumps_dir.mkdir(parents=True, exist_ok=True)
+            topics_dir.mkdir(parents=True, exist_ok=True)
+            if not findings_index.exists():
+                pid = metadata.get("program_id") or make_program_id(project, program)
+                index_content = (
+                    f"# Findings Index: {program}\n\n"
+                    f"- **program_id**: `{pid}`\n"
+                    f"- **format**: `{metadata.get('executable_format') or 'unknown'}` | "
+                    f"**language**: `{metadata.get('language') or 'unknown'}` | "
+                    f"**compiler**: `{metadata.get('compiler') or 'unknown'}`\n"
+                    f"- **image_base**: `{metadata.get('image_base') or '?'}` | "
+                    f"**functions**: `{metadata.get('function_count', 0)}`\n"
+                    f"- **dumps_dir**: `{dumps_dir}`\n\n"
+                    "## Topics\n\n"
+                    "Store detailed notes in focused files under `topics/<topic>.md` "
+                    "(e.g. `topics/attack-surface.md`, `topics/memory-corruption.md`, "
+                    "`topics/crypto.md`, `topics/iocs.md`) and keep this index concise (< 4 KB).\n\n"
+                    "| Topic | File | Summary |\n"
+                    "|---|---|---|\n\n"
+                    "## Confirmed Findings\n\n"
+                    "| ID | Severity | Address / Function | Topic File | Summary |\n"
+                    "|---|---|---|---|---|\n"
+                )
+                findings_index.write_text(index_content, encoding="utf-8", newline="\n")
+        except OSError:
+            pass
+
+        return str(dumps_dir), str(findings_dir), str(findings_index)
+
+    def _should_spill(self, output_mode: str, *, line_count: int, char_count: int) -> bool:
+        if output_mode == "file":
+            return True
+        if output_mode == "inline":
+            return False
+        return (
+            line_count > self.config.dump_line_threshold
+            or char_count > self.config.dump_char_threshold
+        )
+
+    def _write_dump_file(
+        self,
+        project: str,
+        program: str,
+        filename: str,
+        content: str,
+    ) -> Tuple[Path, int, int]:
+        dumps_dir = self.config.program_dumps_dir(project, program)
+        dumps_dir.mkdir(parents=True, exist_ok=True)
+        path = (dumps_dir / filename).resolve()
+        # Defensive containment check
+        path.relative_to(dumps_dir.resolve())
+        path.write_text(content, encoding="utf-8", newline="\n")
+        line_count = content.count("\n") + (0 if not content or content.endswith("\n") else 1)
+        size_bytes = len(content.encode("utf-8"))
+        return path, line_count, size_bytes
+
+    @staticmethod
+    def _format_disassembly_lines(insts: List[Dict[str, Any]]) -> List[str]:
+        lines: List[str] = []
+        for ins in insts:
+            addr = ins.get("address", "")
+            raw_bytes = ins.get("bytes", "")
+            mnemonic = ins.get("mnemonic", "")
+            operands = ins.get("operands", ins.get("text", ""))
+            base = f"{addr}  {raw_bytes:<16} {mnemonic} {operands}".rstrip()
+            extras: List[str] = []
+            if ins.get("comment"):
+                extras.append(str(ins["comment"]))
+            if ins.get("flows_to"):
+                flows = ins["flows_to"]
+                if isinstance(flows, list) and flows:
+                    extras.append("-> " + ", ".join(str(f) for f in flows))
+            if extras:
+                base = f"{base}  ; {' | '.join(extras)}"
+            lines.append(base)
+        return lines
+
+    @staticmethod
+    def _format_decompile_file(
+        program_id: str, target: str, dec: Dict[str, Any]
+    ) -> str:
+        header = [
+            f"// Program: {program_id}",
+            f"// Function: {dec.get('function_name', target)} @ {dec.get('address', '?')}",
+        ]
+        if dec.get("signature"):
+            header.append(f"// Signature: {dec['signature']}")
+        locals_list = dec.get("local_variables")
+        if isinstance(locals_list, list) and locals_list:
+            header.append(f"// Locals ({len(locals_list)}):")
+            for lv in locals_list:
+                if isinstance(lv, dict):
+                    header.append(
+                        f"//   {lv.get('type', '?')} {lv.get('name', '?')} (size={lv.get('size', '?')})"
+                    )
+        body = str(dec.get("c_code", ""))
+        return "\n".join(header) + "\n\n" + body + ("" if body.endswith("\n") else "\n")
+
+    # ------------------------------------------------------------------
     # Tool implementations
     # ------------------------------------------------------------------
 
@@ -900,10 +1038,18 @@ class ToolService:
                 "cached": bool(raw.get("cached", False)),
                 "memory_blocks": blocks,
             }
+            dumps_dir, findings_dir, findings_index = self._ensure_program_workspace(
+                proj, prog, structured
+            )
+            structured["dumps_dir"] = dumps_dir
+            structured["findings_dir"] = findings_dir
+            structured["findings_index"] = findings_index
             summary = (
                 f"Analyzed `{pid}` ({structured['executable_format']}, {structured['language']}, "
                 f"{structured['function_count']} funcs, {len(blocks)} sections, "
-                f"base {structured['image_base']}, cached={structured['cached']})."
+                f"base {structured['image_base']}, cached={structured['cached']}).\n"
+                f"Dumps dir: `{dumps_dir}` | Findings index: `{findings_index}` "
+                f"(split topic notes under `topics/<topic>.md`)."
             )
             links = [
                 _make_resource_link(
@@ -1125,10 +1271,16 @@ class ToolService:
         if view not in ("decompile", "disassembly", "cfg", "all"):
             raise MCPProtocolError(INVALID_PARAMS, f"Invalid inspect_code view: '{view}'")
 
+        output_mode = args.get("output_mode", "auto")
+        if output_mode not in ("auto", "file", "inline"):
+            raise MCPProtocolError(
+                INVALID_PARAMS, f"Invalid inspect_code output_mode: '{output_mode}'"
+            )
+
         include_locals = bool(args.get("include_locals", True))
         include_cfg_inst = bool(args.get("include_cfg_instructions", False))
         end_addr = args.get("end_address")
-        max_inst = max(1, min(500, int(args.get("max_instructions", 80))))
+        max_inst = max(1, min(5000, int(args.get("max_instructions", 80))))
 
         bridge = self._get_bridge()
         structured: Dict[str, Any] = {
@@ -1138,6 +1290,8 @@ class ToolService:
             "view": view,
         }
         text_parts: List[str] = []
+        dump_paths: Dict[str, str] = {}
+        safe_target = safe_path_segment(target, fallback="target")
 
         if view in ("decompile", "all"):
             dec = await bridge.decompile_function_async(project, program, target)
@@ -1145,11 +1299,44 @@ class ToolService:
                 return self._attach_meta(_tool_error(str(dec.get("error", "Decompile failed"))), server_info)
             if not include_locals:
                 dec = {k: v for k, v in dec.items() if k != "local_variables"}
-            structured["decompile"] = dec
-            text_parts.append(
-                f"// {dec.get('function_name', target)} @ {dec.get('address', '?')}\n"
-                f"{dec.get('c_code', '')}"
-            )
+
+            c_code = str(dec.get("c_code", ""))
+            c_lines = c_code.splitlines()
+            if self._should_spill(output_mode, line_count=len(c_lines), char_count=len(c_code)):
+                file_text = self._format_decompile_file(program_id, target, dec)
+                dump_path, line_count, size_bytes = self._write_dump_file(
+                    project, program, f"{safe_target}.c", file_text
+                )
+                dump_paths["decompile"] = str(dump_path)
+                preview_lines = c_lines[:20]
+                preview = "\n".join(preview_lines)
+                locals_list = dec.get("local_variables")
+                structured["decompile"] = {
+                    "status": "success",
+                    "spilled_to_disk": True,
+                    "dump_path": str(dump_path),
+                    "function_name": dec.get("function_name", target),
+                    "address": dec.get("address", ""),
+                    "signature": dec.get("signature", ""),
+                    "line_count": line_count,
+                    "size_bytes": size_bytes,
+                    "local_variable_count": len(locals_list) if isinstance(locals_list, list) else 0,
+                    "preview": preview,
+                }
+                more_lines = max(0, len(c_lines) - len(preview_lines))
+                text_parts.append(
+                    f"// Decompiled {dec.get('function_name', target)} @ {dec.get('address', '?')} "
+                    f"({len(c_lines)} C lines, {size_bytes}B) written to: {dump_path}\n"
+                    f"// Use Grep or Read(offset, limit) on this file instead of loading full code into context.\n"
+                    f"{preview}"
+                    + (f"\n// ... (+{more_lines} more C lines in {dump_path})" if more_lines else "")
+                )
+            else:
+                structured["decompile"] = dec
+                text_parts.append(
+                    f"// {dec.get('function_name', target)} @ {dec.get('address', '?')}\n"
+                    f"{c_code}"
+                )
 
         if view in ("disassembly", "all"):
             dis = await bridge.get_disassembly_async(
@@ -1157,16 +1344,62 @@ class ToolService:
             )
             if dis.get("status") != "success":
                 return self._attach_meta(_tool_error(str(dis.get("error", "Disassembly failed"))), server_info)
-            structured["disassembly"] = dis
             insts = dis.get("instructions", [])
-            lines = [f"; Disassembly of {target} ({len(insts)} instructions):"]
-            for ins in insts[:40]:
-                lines.append(
-                    f"  {ins.get('address')}  {ins.get('bytes', ''):<16} {ins.get('mnemonic', '')} {ins.get('operands', ins.get('text', ''))}".rstrip()
+            asm_lines = self._format_disassembly_lines(insts)
+            asm_body = "\n".join(asm_lines)
+            if self._should_spill(output_mode, line_count=len(insts), char_count=len(asm_body)):
+                header_lines = [
+                    f"; Program: {program_id}",
+                    f"; Target: {dis.get('function_name', target)} ({len(insts)} instructions)",
+                ]
+                if dis.get("signature"):
+                    header_lines.append(f"; Signature: {dis['signature']}")
+                if end_addr:
+                    header_lines.append(f"; Range: {target} .. {end_addr}")
+                if dis.get("truncated"):
+                    header_lines.append(f"; Note: truncated at max_instructions={max_inst}")
+                file_text = "\n".join(header_lines) + "\n" + asm_body + "\n"
+                if end_addr:
+                    safe_end = safe_path_segment(end_addr, fallback="end")
+                    asm_filename = f"{safe_target}_to_{safe_end}.asm"
+                else:
+                    asm_filename = f"{safe_target}.asm"
+                dump_path, line_count, size_bytes = self._write_dump_file(
+                    project, program, asm_filename, file_text
                 )
-            if len(insts) > 40:
-                lines.append(f"  ; ... +{len(insts) - 40} more in structuredContent")
-            text_parts.append("\n".join(lines))
+                dump_paths["disassembly"] = str(dump_path)
+                preview_lines = asm_lines[:15]
+                preview = "\n".join(preview_lines)
+                structured["disassembly"] = {
+                    "status": "success",
+                    "spilled_to_disk": True,
+                    "dump_path": str(dump_path),
+                    "function_name": dis.get("function_name", target),
+                    "instruction_count": len(insts),
+                    "line_count": line_count,
+                    "size_bytes": size_bytes,
+                    "truncated": bool(dis.get("truncated", False)),
+                    "start_address": insts[0].get("address", "") if insts else "",
+                    "end_address": insts[-1].get("address", "") if insts else "",
+                    "preview": preview,
+                }
+                more_insts = max(0, len(insts) - len(preview_lines))
+                lines = [
+                    f"; Disassembly of {target} ({len(insts)} instructions, {size_bytes}B) written to: {dump_path}",
+                    "; Use Grep or Read(offset, limit) on this file instead of loading full disassembly into context.",
+                    *preview_lines,
+                ]
+                if more_insts:
+                    lines.append(f"; ... (+{more_insts} more instructions in {dump_path})")
+                text_parts.append("\n".join(lines))
+            else:
+                structured["disassembly"] = dis
+                lines = [f"; Disassembly of {target} ({len(insts)} instructions):"]
+                for asm_line in asm_lines[:40]:
+                    lines.append(f"  {asm_line}")
+                if len(asm_lines) > 40:
+                    lines.append(f"  ; ... +{len(asm_lines) - 40} more in structuredContent")
+                text_parts.append("\n".join(lines))
 
         if view in ("cfg", "all"):
             cfg = await bridge.get_basic_blocks_async(project, program, target)
@@ -1178,11 +1411,40 @@ class ToolService:
                     {k: v for k, v in b.items() if k != "instructions"}
                     for b in cfg["basic_blocks"]
                 ]
-            structured["cfg"] = cfg
-            text_parts.append(
-                f"CFG for `{cfg.get('function_name', target)}`: "
-                f"{cfg.get('block_count', 0)} blocks, {cfg.get('edge_count', 0)} edges."
-            )
+            compact_cfg_str = _compact_json(cfg)
+            block_count = int(cfg.get("block_count", len(cfg.get("basic_blocks", []))))
+            if self._should_spill(output_mode, line_count=block_count, char_count=len(compact_cfg_str)):
+                pretty_cfg = json.dumps(cfg, indent=2) + "\n"
+                dump_path, line_count, size_bytes = self._write_dump_file(
+                    project, program, f"{safe_target}.cfg.json", pretty_cfg
+                )
+                dump_paths["cfg"] = str(dump_path)
+                structured["cfg"] = {
+                    "status": "success",
+                    "spilled_to_disk": True,
+                    "dump_path": str(dump_path),
+                    "function_name": cfg.get("function_name", target),
+                    "address": cfg.get("address", ""),
+                    "block_count": block_count,
+                    "edge_count": int(cfg.get("edge_count", len(cfg.get("edges", [])))),
+                    "line_count": line_count,
+                    "size_bytes": size_bytes,
+                }
+                text_parts.append(
+                    f"CFG for `{cfg.get('function_name', target)}`: "
+                    f"{block_count} blocks, {cfg.get('edge_count', 0)} edges ({size_bytes}B) "
+                    f"written to: {dump_path}\n"
+                    "Use Grep or Read(offset, limit) on this file to inspect blocks/edges."
+                )
+            else:
+                structured["cfg"] = cfg
+                text_parts.append(
+                    f"CFG for `{cfg.get('function_name', target)}`: "
+                    f"{cfg.get('block_count', 0)} blocks, {cfg.get('edge_count', 0)} edges."
+                )
+
+        if dump_paths:
+            structured["dump_paths"] = dump_paths
 
         links = [
             _make_resource_link(
@@ -1637,6 +1899,7 @@ class ToolService:
                 "target": args["target"],
                 "view": view,
                 "include_cfg_instructions": True,
+                "output_mode": "inline",
             },
             server_info,
         )

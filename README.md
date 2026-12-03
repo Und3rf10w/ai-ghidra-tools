@@ -31,7 +31,37 @@ cd plugins/ghidra/servers/ghidra-mcp
 pip install -r requirements.txt
 ```
 
-### 3. Run the Streamable HTTP Server
+### 3. Use with Claude Code (Auto-Managed Lifecycle)
+
+`plugins/ghidra/.mcp.json` uses the bundled `stdio_bridge.py` wrapper, which automatically starts `server.py` on a local loopback port (preferring `127.0.0.1:8765`, falling back to an ephemeral port if busy), proxies MCP JSON-RPC over Streamable HTTP (preserving the full HTTP stack including `/health`, `/mcp/server-card`, and SSE), and shuts `server.py` down cleanly when Claude Code exits:
+
+```bash
+claude --plugin-dir ./plugins/ghidra
+```
+
+On Windows PowerShell (do not include a trailing `\` inside quotes):
+
+```powershell
+claude --plugin-dir "C:\Users\<you>\repos\ai-ghidra-tools\plugins\ghidra"
+```
+
+```json
+{
+  "mcpServers": {
+    "ghidra-mcp": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/servers/ghidra-mcp/stdio_bridge.py"
+      ]
+    }
+  }
+}
+```
+
+### 4. Standalone Streamable HTTP Server (Optional)
+
+You can still run `server.py` directly for remote/shared deployments or direct HTTP MCP clients:
 
 ```bash
 export GHIDRA_INSTALL=~/ghidra_12.0.2_PUBLIC
@@ -44,7 +74,7 @@ Or via `uvicorn`:
 uvicorn server:app --app-dir plugins/ghidra/servers/ghidra-mcp --host 127.0.0.1 --port 8765
 ```
 
-### 4. Client Configuration (`.mcp.json`)
+Direct HTTP client configuration:
 
 ```json
 {
@@ -56,6 +86,8 @@ uvicorn server:app --app-dir plugins/ghidra/servers/ghidra-mcp --host 127.0.0.1 
   }
 }
 ```
+
+To attach the stdio bridge to an already-running HTTP server without spawning a child process, pass `--url http://127.0.0.1:8765/mcp` (or set `GHIDRA_MCP_BRIDGE_URL`).
 
 ## HTTP Endpoints
 
@@ -71,9 +103,9 @@ uvicorn server:app --app-dir plugins/ghidra/servers/ghidra-mcp --host 127.0.0.1 
 
 | Tool | Visibility | Description |
 |---|---|---|
-| `analyze_binary` | model, app | Import/analyze binary -> stateless `program_id`. Supports `async_task=true` (Tasks) + Binary Overview App. |
+| `analyze_binary` | model, app | Import/analyze binary -> stateless `program_id`, `dumps_dir`, and `findings_index`. Supports `async_task=true` (Tasks) + Binary Overview App. |
 | `inspect_program` | model, app | Paginated `projects`, `functions`, `symbols`, `classes`, `memory_map` (`detail="compact"` default). |
-| `inspect_code` | model, app | `decompile`, `disassembly`, `cfg`, or `all` + interactive Code/CFG Studio App. |
+| `inspect_code` | model, app | `decompile`, `disassembly`, `cfg`, or `all` + interactive Code/CFG Studio App. Auto-spills large dumps (`output_mode="auto"`\|`"file"`\|`"inline"`) to `dumps_dir` for grepping. |
 | `trace_references` | model, app | `xrefs`, `call_graph`, or `both` + interactive Call Graph Explorer App. |
 | `search_binary` | model, app | Paginated `strings`, wildcard `bytes`, or `data` reads (supports `async_task=true`). |
 | `annotate_program` | model, app | Batch `rename_symbol`, `add_comment`, and `set_function_signature` in one call. |
@@ -94,17 +126,41 @@ uvicorn server:app --app-dir plugins/ghidra/servers/ghidra-mcp --host 127.0.0.1 
   - `ghidra://{project}/{program}/functions/{target}/cfg`
 - **Skills (`skills/list`, `skills/get`, `resources/directory/read`)**: `ghidra-scripting`, `vulnerability-hunting`, `malware-triage`, `binary-patching-emulation`
 
-## Environment Variables
+## Plugin Config & Environment Variables
 
-| Variable | Default | Description |
+Plugin options are declared in `plugins/ghidra/.claude-plugin/plugin.json` (`userConfig`) and can be set via Claude Code `pluginConfigs`, `plugins/ghidra/config.local.json` (gitignored), `GHIDRA_MCP_CONFIG`, environment variables, or `server.py` CLI flags (`--jvm-max-heap`, `--close-programs-on-switch` / `--no-close-programs-on-switch`, `--max-open-programs`, `--data-dir`, `--dump-line-threshold`, `--dump-char-threshold`, `--config`):
+
+| Variable / Config Key | Default | Description |
 |---|---|---|
 | `GHIDRA_INSTALL` | `~/work/reverse/ghidra_12.0.2_PUBLIC` | Path to Ghidra installation |
 | `GHIDRA_WORKSPACE` | `~/.claude/ghidra-workspace` | Persistent project & metadata cache directory |
-| `GHIDRA_HEADLESS_MAXMEM` | `4G` | JVM heap limit for `analyzeHeadless` |
+| `GHIDRA_MCP_DATA_DIR` / `CLAUDE_PLUGIN_DATA` / `data_dir` | `CLAUDE_PLUGIN_DATA` or `<temp>/ghidra-mcp` | Directory for disk-spilled dumps (`dumps/<project>/<program>/`) and split findings (`findings/<project>/<program>/index.md` + `topics/<topic>.md`) |
+| `GHIDRA_MCP_DUMP_LINE_THRESHOLD` / `dump_line_threshold` | `60` | Line/instruction threshold above which `inspect_code` (`output_mode="auto"`) writes dumps to disk instead of returning them inline |
+| `GHIDRA_MCP_DUMP_CHAR_THRESHOLD` / `dump_char_threshold` | `4096` | Character threshold above which `inspect_code` (`output_mode="auto"`) writes dumps to disk |
+| `GHIDRA_MCP_JVM_MAX_HEAP` / `GHIDRA_HEADLESS_MAXMEM` / `jvm_max_heap` | `4G` | JVM heap cap (`-Xmx`) for Ghidra headless runs (accepts `8g`, `6G`, or `-Xmx8g`) |
+| `GHIDRA_MCP_CLOSE_PROGRAMS_ON_SWITCH` / `close_programs_on_switch` | `true` | Close/release LRU open programs when switching binaries |
+| `GHIDRA_MCP_MAX_OPEN_PROGRAMS` / `max_open_programs` | `1` | Maximum Ghidra programs & concurrent headless JVM slots allowed open at once (`>= 1`) |
+| `GHIDRA_MCP_CONFIG` | *(none)* | Optional path to a JSON plugin config file |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | Bind address (loopback recommended) |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP port |
 | `GHIDRA_MCP_ALLOWED_ORIGINS` | loopback | Comma-separated allowed `Origin` values |
 | `GHIDRA_MCP_AUTH_MODE` | `none` | `none` (local default) or `bearer` (optional OAuth 2.1) |
+
+### Disk Dumps & Split Findings Layout
+
+To prevent long reverse-engineering sessions from burning LLM context on huge disassembly dumps or re-reading monolithic findings files, the plugin stores session artifacts under `data_dir` (`CLAUDE_PLUGIN_DATA` if set, otherwise `<system temp>/ghidra-mcp`):
+
+```text
+<data_dir>/
+  dumps/<project>/<program>/
+    <target>.asm          # Disassembly dumps (greppable)
+    <target>.c            # Large decompiled C dumps
+    <target>.cfg.json     # Large CFG dumps
+  findings/<project>/<program>/
+    index.md              # Compact table of contents & confirmed findings summary (< 4 KB)
+    topics/
+      <topic>.md          # Focused per-topic notes (e.g. attack-surface.md, crypto.md, iocs.md)
+```
 
 ## Running Tests
 
