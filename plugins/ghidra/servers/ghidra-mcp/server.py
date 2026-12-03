@@ -62,8 +62,10 @@ from config import (
     SUPPORTED_VERSIONS,
     ServerConfig,
     normalize_jvm_max_heap,
+    parse_ghidra_server_url,
     parse_positive_int,
     resolve_data_dir,
+    sanitize_ghidra_user,
 )
 from events import EventBus
 from ghidra_bridge import GhidraBridge
@@ -113,6 +115,10 @@ SERVER_INSTRUCTIONS = (
 
 CLIENT_HEADER_GHIDRA_INSTALL = "x-ghidra-install"
 CLIENT_HEADER_GHIDRA_WORKSPACE = "x-ghidra-workspace"
+CLIENT_HEADER_GHIDRA_SERVER_URL = "x-ghidra-server-url"
+CLIENT_HEADER_GHIDRA_SERVER_USER = "x-ghidra-server-user"
+
+BridgeKey = Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]
 
 
 def _is_loopback_peer(host: Optional[str]) -> bool:
@@ -140,10 +146,10 @@ class GhidraMCPServer:
     ):
         self.config = config or ServerConfig.from_env()
         self._bridge: Optional[GhidraBridge] = bridge
-        self._bridge_pool: Dict[Tuple[Optional[str], Optional[str]], GhidraBridge] = {}
-        self._bridge_override: ContextVar[
-            Optional[Tuple[Optional[str], Optional[str]]]
-        ] = ContextVar("ghidra_mcp_bridge_override", default=None)
+        self._bridge_pool: Dict[BridgeKey, GhidraBridge] = {}
+        self._bridge_override: ContextVar[Optional[BridgeKey]] = ContextVar(
+            "ghidra_mcp_bridge_override", default=None
+        )
         self._stream_max_duration_s = stream_max_duration_s
 
         self.auth = OAuthResourceServer(self.config)
@@ -171,6 +177,8 @@ class GhidraMCPServer:
         self,
         ghidra_install: Optional[str],
         ghidra_workspace: Optional[str],
+        ghidra_server_url: Optional[str] = None,
+        ghidra_server_user: Optional[str] = None,
     ) -> GhidraBridge:
         return GhidraBridge(
             ghidra_install=ghidra_install,
@@ -179,69 +187,141 @@ class GhidraMCPServer:
             max_memory=self.config.jvm_max_heap,
             close_programs_on_switch=self.config.close_programs_on_switch,
             max_open_programs=self.config.max_open_programs,
+            ghidra_server_url=ghidra_server_url,
+            ghidra_server_user=ghidra_server_user,
+            ghidra_server_keystore=self.config.ghidra_server_keystore,
+            commit_prefix=self.config.ghidra_server_commit_prefix,
         )
 
     def get_bridge(self) -> GhidraBridge:
         override = self._bridge_override.get()
         if override is not None:
-            ov_install, ov_workspace = override
+            ov_install, ov_workspace, ov_server_url, ov_server_user = override
             eff_install = ov_install or self.config.ghidra_install
             eff_workspace = ov_workspace or self.config.ghidra_workspace
-            key = (eff_install, eff_workspace)
+            eff_server_url = ov_server_url or self.config.ghidra_server_url
+            eff_server_user = ov_server_user or self.config.ghidra_server_user
+            key: BridgeKey = (
+                eff_install,
+                eff_workspace,
+                eff_server_url,
+                eff_server_user,
+            )
             pooled = self._bridge_pool.get(key)
             if pooled is None:
-                pooled = self._new_bridge(eff_install, eff_workspace)
+                pooled = self._new_bridge(
+                    eff_install,
+                    eff_workspace,
+                    ghidra_server_url=eff_server_url,
+                    ghidra_server_user=eff_server_user,
+                )
                 self._bridge_pool[key] = pooled
             return pooled
 
         if self._bridge is None:
             self._bridge = self._new_bridge(
-                self.config.ghidra_install, self.config.ghidra_workspace
+                self.config.ghidra_install,
+                self.config.ghidra_workspace,
+                ghidra_server_url=self.config.ghidra_server_url,
+                ghidra_server_user=self.config.ghidra_server_user,
             )
         return self._bridge
 
     def _resolve_client_path_override(
-        self, request: Request, headers_lower: Dict[str, str]
-    ) -> Optional[Tuple[Optional[str], Optional[str]]]:
+        self,
+        request: Request,
+        headers_lower: Dict[str, str],
+        principal_subject: Optional[str] = None,
+    ) -> Optional[BridgeKey]:
         raw_install = headers_lower.get(CLIENT_HEADER_GHIDRA_INSTALL)
         raw_workspace = headers_lower.get(CLIENT_HEADER_GHIDRA_WORKSPACE)
-        if raw_install is None and raw_workspace is None:
-            return None
-
-        if not self.config.allow_client_paths:
-            raise MCPProtocolError(
-                INVALID_PARAMS,
-                (
-                    "Client-supplied X-Ghidra-Install / X-Ghidra-Workspace headers are "
-                    "disabled on this server. Start server.py with --allow-client-paths "
-                    "(or GHIDRA_MCP_ALLOW_CLIENT_PATHS=true) for opt-in local loopback overrides."
-                ),
-                http_status=403,
-            )
-
-        peer_host = request.client.host if request.client is not None else None
-        if not _is_loopback_peer(peer_host):
-            raise MCPProtocolError(
-                INVALID_PARAMS,
-                "Client-supplied Ghidra path overrides are restricted to local loopback peers.",
-                http_status=403,
-            )
+        raw_server_url = headers_lower.get(CLIENT_HEADER_GHIDRA_SERVER_URL)
+        raw_server_user = headers_lower.get(CLIENT_HEADER_GHIDRA_SERVER_USER)
+        has_client_headers = any(
+            v is not None
+            for v in (raw_install, raw_workspace, raw_server_url, raw_server_user)
+        )
 
         ov_install: Optional[str] = None
-        if raw_install is not None:
-            val = decode_mcp_header_value(raw_install).strip()
-            if val:
-                ov_install = val
-
         ov_workspace: Optional[str] = None
-        if raw_workspace is not None:
-            val = decode_mcp_header_value(raw_workspace).strip()
-            if val:
-                ov_workspace = val
+        ov_server_url: Optional[str] = None
+        ov_server_user: Optional[str] = None
 
-        if ov_install is None and ov_workspace is None:
+        if has_client_headers:
+            if not self.config.allow_client_paths:
+                raise MCPProtocolError(
+                    INVALID_PARAMS,
+                    (
+                        "Client-supplied X-Ghidra-* headers are disabled on this server. "
+                        "Start server.py with --allow-client-paths "
+                        "(or GHIDRA_MCP_ALLOW_CLIENT_PATHS=true) for opt-in local loopback overrides."
+                    ),
+                    http_status=403,
+                )
+
+            peer_host = request.client.host if request.client is not None else None
+            if not _is_loopback_peer(peer_host):
+                raise MCPProtocolError(
+                    INVALID_PARAMS,
+                    "Client-supplied Ghidra path overrides are restricted to local loopback peers.",
+                    http_status=403,
+                )
+
+            if raw_install is not None:
+                val = decode_mcp_header_value(raw_install).strip()
+                if val:
+                    ov_install = val
+
+            if raw_workspace is not None:
+                val = decode_mcp_header_value(raw_workspace).strip()
+                if val:
+                    ov_workspace = val
+
+            if raw_server_url is not None:
+                val = decode_mcp_header_value(raw_server_url).strip()
+                if val:
+                    try:
+                        parsed = parse_ghidra_server_url(val)
+                        ov_server_url = parsed.url if parsed is not None else None
+                    except ValueError as exc:
+                        raise MCPProtocolError(
+                            INVALID_PARAMS, str(exc), http_status=400
+                        ) from exc
+
+            if raw_server_user is not None:
+                val = decode_mcp_header_value(raw_server_user).strip()
+                if val:
+                    try:
+                        ov_server_user = sanitize_ghidra_user(val)
+                    except ValueError as exc:
+                        raise MCPProtocolError(
+                            INVALID_PARAMS, str(exc), http_status=400
+                        ) from exc
+
+        # Optional multiplayer OAuth principal -> Ghidra Server -connect <userID> mapping
+        if (
+            ov_server_user is None
+            and principal_subject
+            and self.config.ghidra_server_map_oauth_user
+            and (ov_server_url or self.config.ghidra_server_url)
+        ):
+            try:
+                ov_server_user = sanitize_ghidra_user(principal_subject)
+            except ValueError as exc:
+                raise MCPProtocolError(
+                    INVALID_PARAMS,
+                    f"Authenticated OAuth subject cannot be mapped to Ghidra Server userID: {exc}",
+                    http_status=400,
+                ) from exc
+
+        if (
+            ov_install is None
+            and ov_workspace is None
+            and ov_server_url is None
+            and ov_server_user is None
+        ):
             return None
-        return (ov_install, ov_workspace)
+        return (ov_install, ov_workspace, ov_server_url, ov_server_user)
 
     async def _on_task_update(self, detailed_task: Dict[str, Any]) -> None:
         await self.subscriptions.notify_task_status(detailed_task)
@@ -431,8 +511,13 @@ class GhidraMCPServer:
 
     async def _http_health(self, request: Request) -> Response:
         ghidra_status: Dict[str, Any] = {
+            "mode": "shared" if self.config.is_shared_project_mode else "local",
             "ghidraInstall": str(self.config.resolved_ghidra_install),
             "preferEnvGhidraInstall": self.config.prefer_env_ghidra_install,
+            "ghidraServerUrl": self.config.ghidra_server_url,
+            "ghidraServerUser": self.config.ghidra_server_user,
+            "ghidraServerKeystoreConfigured": bool(self.config.ghidra_server_keystore),
+            "ghidraServerMapOAuthUser": self.config.ghidra_server_map_oauth_user,
             "allowClientPaths": self.config.allow_client_paths,
             "bridgePoolSize": len(self._bridge_pool),
             "jvmMaxHeap": self.config.jvm_max_heap,
@@ -611,9 +696,13 @@ class GhidraMCPServer:
         if ctx.request_id is None:
             return Response(status_code=202)
 
-        # 8b. Opt-in local loopback per-request Ghidra install/workspace overrides
+        # 8b. Opt-in local loopback overrides & optional OAuth -> Ghidra Server user mapping
         try:
-            bridge_override = self._resolve_client_path_override(request, headers_lower)
+            bridge_override = self._resolve_client_path_override(
+                request,
+                headers_lower,
+                principal_subject=principal.subject if principal is not None else None,
+            )
         except MCPProtocolError as exc:
             return JSONResponse(
                 exc.to_jsonrpc_response(ctx.request_id),
@@ -721,7 +810,7 @@ class GhidraMCPServer:
         ctx: RequestContext,
         request: Request,
         *,
-        bridge_override: Optional[Tuple[Optional[str], Optional[str]]] = None,
+        bridge_override: Optional[BridgeKey] = None,
     ) -> AsyncIterator[str]:
         """
         Stream request-scoped notifications (notifications/progress,
@@ -858,7 +947,33 @@ def main() -> None:
         "--allow-client-paths",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Allow local loopback clients to override Ghidra install/workspace via X-Ghidra-Install / X-Ghidra-Workspace headers (opt-in, default: false)",
+        help="Allow local loopback clients to override Ghidra install/workspace via X-Ghidra-* headers (opt-in, default: false)",
+    )
+    parser.add_argument(
+        "--ghidra-server-url",
+        default=None,
+        help="Ghidra Server shared repository URL (e.g. 'ghidra://host:13100/repo[/folder]')",
+    )
+    parser.add_argument(
+        "--ghidra-server-user",
+        default=None,
+        help="Ghidra Server userID passed via -connect <userID> (requires Ghidra Server -u)",
+    )
+    parser.add_argument(
+        "--ghidra-server-keystore",
+        default=None,
+        help="Path to passwordless PKI keystore or PEM SSH private key (-keystore)",
+    )
+    parser.add_argument(
+        "--ghidra-server-commit-prefix",
+        default=None,
+        help="Prefix for Ghidra Server -commit messages (default: 'ghidra-mcp')",
+    )
+    parser.add_argument(
+        "--ghidra-server-map-oauth-user",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Map authenticated OAuth principal subject to Ghidra Server -connect <userID>",
     )
     parser.add_argument(
         "--jvm-max-heap",
@@ -920,6 +1035,19 @@ def main() -> None:
         cfg.ghidra_install = args.ghidra_install.strip() or None
     if args.allow_client_paths is not None:
         cfg.allow_client_paths = bool(args.allow_client_paths)
+    if args.ghidra_server_url is not None:
+        parsed_srv = parse_ghidra_server_url(args.ghidra_server_url)
+        cfg.ghidra_server_url = parsed_srv.url if parsed_srv is not None else None
+    if args.ghidra_server_user is not None:
+        cfg.ghidra_server_user = sanitize_ghidra_user(args.ghidra_server_user)
+    if args.ghidra_server_keystore is not None:
+        cfg.ghidra_server_keystore = args.ghidra_server_keystore.strip() or None
+    if args.ghidra_server_commit_prefix is not None:
+        cfg.ghidra_server_commit_prefix = (
+            args.ghidra_server_commit_prefix.strip() or "ghidra-mcp"
+        )
+    if args.ghidra_server_map_oauth_user is not None:
+        cfg.ghidra_server_map_oauth_user = bool(args.ghidra_server_map_oauth_user)
     if args.jvm_max_heap is not None:
         cfg.jvm_max_heap = normalize_jvm_max_heap(args.jvm_max_heap)
     if args.close_programs_on_switch is not None:

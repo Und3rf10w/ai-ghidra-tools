@@ -30,10 +30,13 @@ from weakref import WeakKeyDictionary
 
 from config import (
     DEFAULT_GHIDRA_INSTALL,
+    GhidraServerTarget,
     normalize_jvm_max_heap,
     parse_bool_option,
+    parse_ghidra_server_url,
     parse_positive_int,
     resolve_ghidra_install,
+    sanitize_ghidra_user,
 )
 
 
@@ -98,6 +101,10 @@ class GhidraBridge:
         max_memory: Optional[str] = None,
         close_programs_on_switch: Optional[bool] = None,
         max_open_programs: Optional[int] = None,
+        ghidra_server_url: Optional[str] = None,
+        ghidra_server_user: Optional[str] = None,
+        ghidra_server_keystore: Optional[str] = None,
+        commit_prefix: str = "ghidra-mcp",
     ):
         if ghidra_install is None or not str(ghidra_install).strip():
             prefer_env = parse_bool_option(
@@ -158,6 +165,50 @@ class GhidraBridge:
             raw_max_open, default=1, name="max_open_programs"
         )
 
+        # Optional Ghidra Server shared repository configuration (ghidra://...)
+        raw_srv_url = (
+            ghidra_server_url
+            if ghidra_server_url is not None
+            else (
+                os.environ.get("GHIDRA_SERVER_URL")
+                or os.environ.get("GHIDRA_MCP_SERVER_URL")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_GHIDRA_SERVER_URL")
+            )
+        )
+        self.server_target: Optional[GhidraServerTarget] = parse_ghidra_server_url(
+            raw_srv_url
+        )
+        self.ghidra_server_url: Optional[str] = (
+            self.server_target.url if self.server_target is not None else None
+        )
+
+        raw_srv_user = (
+            ghidra_server_user
+            if ghidra_server_user is not None
+            else (
+                os.environ.get("GHIDRA_SERVER_USER")
+                or os.environ.get("GHIDRA_MCP_SERVER_USER")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_GHIDRA_SERVER_USER")
+            )
+        )
+        self.ghidra_server_user: Optional[str] = sanitize_ghidra_user(raw_srv_user)
+
+        raw_srv_ks = (
+            ghidra_server_keystore
+            if ghidra_server_keystore is not None
+            else (
+                os.environ.get("GHIDRA_SERVER_KEYSTORE")
+                or os.environ.get("GHIDRA_MCP_SERVER_KEYSTORE")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_GHIDRA_SERVER_KEYSTORE")
+            )
+        )
+        self.ghidra_server_keystore: Optional[Path] = (
+            Path(raw_srv_ks.strip()).expanduser()
+            if isinstance(raw_srv_ks, str) and raw_srv_ks.strip()
+            else None
+        )
+        self.commit_prefix: str = str(commit_prefix or "ghidra-mcp").strip() or "ghidra-mcp"
+
         # Open-program LRU registry & active subprocess tracking
         self._state_lock = threading.Lock()
         self._open_programs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -182,6 +233,38 @@ class GhidraBridge:
     def jvm_heap_arg(self) -> str:
         """Return the JVM -Xmx flag corresponding to max_memory (e.g. '-Xmx8g')."""
         return f"-Xmx{self.max_memory}"
+
+    @property
+    def is_shared_mode(self) -> bool:
+        """True when backed by a Ghidra Server repository (`ghidra://...`)."""
+        return self.server_target is not None
+
+    def _format_commit_message(self, action: str) -> str:
+        actor = f" ({self.ghidra_server_user})" if self.ghidra_server_user else ""
+        return f"{self.commit_prefix}{actor}: {action}"
+
+    def _build_headless_cmd(
+        self,
+        project_dir: Path,
+        project_name: str,
+        args: List[str],
+        *,
+        read_only: bool = True,
+        commit_message: Optional[str] = None,
+    ) -> List[str]:
+        if self.server_target is not None:
+            target_url = self.server_target.url_for_project(project_name)
+            cmd = [str(self.analyze_headless), target_url] + list(args)
+            if self.ghidra_server_user:
+                cmd.extend(["-connect", self.ghidra_server_user])
+            if self.ghidra_server_keystore is not None:
+                cmd.extend(["-keystore", str(self.ghidra_server_keystore)])
+            if not read_only:
+                cmd.extend(
+                    ["-commit", commit_message or self._format_commit_message("update")]
+                )
+            return cmd
+        return [str(self.analyze_headless), str(project_dir), project_name] + list(args)
 
     def _get_async_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -240,7 +323,9 @@ class GhidraBridge:
                     pass
 
     def _cleanup_project_locks(self, project_name: str) -> None:
-        """Remove stale Ghidra project lock files when a program is closed and idle."""
+        """Remove stale local Ghidra project lock files when a program is closed and idle."""
+        if self.is_shared_mode:
+            return
         for suffix in (".lock", ".lock~"):
             lock_path = self.projects_dir / f"{project_name}{suffix}"
             if lock_path.exists():
@@ -255,11 +340,14 @@ class GhidraBridge:
             return list(self._open_programs.keys())
 
     def get_runtime_status(self) -> Dict[str, Any]:
-        """Return JVM heap cap, program-switching config, and open program state."""
+        """Return JVM heap cap, program-switching config, shared mode, and open program state."""
         with self._state_lock:
             open_programs = list(self._open_programs.keys())
             active_processes = sum(len(procs) for procs in self._active_procs.values())
         return {
+            "mode": "shared" if self.is_shared_mode else "local",
+            "ghidra_server_url": self.ghidra_server_url,
+            "ghidra_server_user": self.ghidra_server_user,
             "jvm_max_heap": self.max_memory,
             "jvm_heap_arg": self.jvm_heap_arg,
             "close_programs_on_switch": self.close_programs_on_switch,
@@ -498,6 +586,12 @@ class GhidraBridge:
                 "function_count": data.get("function_count"),
                 "md5": data.get("md5"),
                 "memory_blocks": data.get("memory_blocks", []),
+                "shared": self.is_shared_mode,
+                "ghidra_server_url": (
+                    self.server_target.url_for_project(project_name)
+                    if self.server_target is not None
+                    else None
+                ),
             }
             self._metadata_file(project_name, program_name).write_text(
                 json.dumps(record, separators=(",", ":")), encoding="utf-8"
@@ -567,9 +661,17 @@ class GhidraBridge:
         timeout: int = 300,
         env: Optional[Dict[str, str]] = None,
         program_id: Optional[str] = None,
+        read_only: bool = True,
+        commit_message: Optional[str] = None,
     ) -> subprocess.CompletedProcess:
         self._ensure_installed()
-        cmd = [str(self.analyze_headless), str(project_dir), project_name] + args
+        cmd = self._build_headless_cmd(
+            project_dir,
+            project_name,
+            args,
+            read_only=read_only,
+            commit_message=commit_message,
+        )
         popen_kwargs: Dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -610,9 +712,17 @@ class GhidraBridge:
         timeout: int = 300,
         env: Optional[Dict[str, str]] = None,
         program_id: Optional[str] = None,
+        read_only: bool = True,
+        commit_message: Optional[str] = None,
     ) -> Tuple[int, str, str]:
         self._ensure_installed()
-        cmd = [str(self.analyze_headless), str(project_dir), project_name] + args
+        cmd = self._build_headless_cmd(
+            project_dir,
+            project_name,
+            args,
+            read_only=read_only,
+            commit_message=commit_message,
+        )
         exec_kwargs: Dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
@@ -621,9 +731,7 @@ class GhidraBridge:
         if platform.system() != "Windows":
             exec_kwargs["start_new_session"] = True
 
-        sem = self._get_async_semaphore()
-        proj_lock = self._get_project_lock(project_name)
-        async with sem, proj_lock:
+        async def _exec() -> Tuple[int, str, str]:
             proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
             self._track_proc(program_id, proc)
             try:
@@ -646,6 +754,17 @@ class GhidraBridge:
                 stderr_b.decode("utf-8", errors="replace"),
             )
 
+        sem = self._get_async_semaphore()
+        # Shared Ghidra Server supports concurrent -readOnly readers without local .gpr locks;
+        # serialize writes (and all local .gpr operations) per project_name.
+        if self.is_shared_mode and read_only:
+            async with sem:
+                return await _exec()
+
+        proj_lock = self._get_project_lock(project_name)
+        async with sem, proj_lock:
+            return await _exec()
+
     def _get_binary_hash(self, binary_path: Path) -> str:
         sha256 = hashlib.sha256()
         with open(binary_path, "rb") as f:
@@ -661,6 +780,8 @@ class GhidraBridge:
             return False
         if project_name is None:
             project_name = f"claude_{self._get_binary_hash(binary)}"
+        if self.is_shared_mode:
+            return self._metadata_file(project_name, binary.name).exists()
         return (self.projects_dir / f"{project_name}.gpr").exists()
 
     # ------------------------------------------------------------------
@@ -686,17 +807,32 @@ class GhidraBridge:
         program_name = binary.name
         program_id = make_program_id(project_name, program_name)
         gpr_file = project_dir / f"{project_name}.gpr"
+        is_cached = (
+            self._metadata_file(project_name, program_name).exists()
+            if self.is_shared_mode
+            else gpr_file.exists()
+        )
+        shared_url = (
+            self.server_target.url_for_project(project_name)
+            if self.server_target is not None
+            else None
+        )
 
         self.activate_program(program_id)
 
-        if gpr_file.exists() and not force:
+        if is_cached and not force:
             try:
-                data = self.execute_script(project_name, program_name, "analyze_binary.py")
+                data = self.execute_script(
+                    project_name, program_name, "analyze_binary.py", read_only=True
+                )
                 if data.get("status") == "success":
                     data["project_name"] = project_name
                     data["project_dir"] = str(project_dir)
                     data["program_id"] = program_id
                     data["cached"] = True
+                    data["shared"] = self.is_shared_mode
+                    if shared_url:
+                        data["ghidra_server_url"] = shared_url
                     self._save_program_metadata(project_name, program_name, data)
                     return data
             except (GhidraError, Exception):
@@ -708,11 +844,17 @@ class GhidraBridge:
             args.extend(["-analysisTimeoutPerFile", "300"])
             args.extend(["-max-cpu", "4"])
         args.extend(["-postScript", "analyze_binary.py"])
-        if gpr_file.exists():
+        if force or (not self.is_shared_mode and gpr_file.exists()):
             args.append("-overwrite")
 
         result = self._run_headless(
-            project_dir, project_name, args, timeout=timeout, program_id=program_id
+            project_dir,
+            project_name,
+            args,
+            timeout=timeout,
+            program_id=program_id,
+            read_only=False,
+            commit_message=self._format_commit_message(f"import {program_name}"),
         )
         if result.returncode != 0 and "ERROR" in result.stderr:
             return {
@@ -726,6 +868,9 @@ class GhidraBridge:
             data["project_name"] = project_name
             data["project_dir"] = str(project_dir)
             data["program_id"] = make_program_id(project_name, program_name)
+            data["shared"] = self.is_shared_mode
+            if shared_url:
+                data["ghidra_server_url"] = shared_url
             if data.get("status") == "success":
                 self._save_program_metadata(project_name, program_name, data)
             return data
@@ -749,12 +894,19 @@ class GhidraBridge:
         program_id = make_program_id(project_name, program_name)
         self.activate_program(program_id)
         args = self._build_script_args(program_name, script_name, script_args, read_only)
+        commit_msg = (
+            None
+            if read_only
+            else self._format_commit_message(f"{script_name} on {program_name}")
+        )
         result = self._run_headless(
             self.projects_dir,
             project_name,
             args,
             timeout=timeout,
             program_id=program_id,
+            read_only=read_only,
+            commit_message=commit_msg,
         )
         return self._handle_script_result(result.returncode, result.stdout, result.stderr)
 
@@ -822,21 +974,34 @@ class GhidraBridge:
         program_name = binary.name
         program_id = make_program_id(project_name, program_name)
         gpr_file = project_dir / f"{project_name}.gpr"
+        is_cached = (
+            self._metadata_file(project_name, program_name).exists()
+            if self.is_shared_mode
+            else gpr_file.exists()
+        )
+        shared_url = (
+            self.server_target.url_for_project(project_name)
+            if self.server_target is not None
+            else None
+        )
 
         await self.activate_program_async(program_id)
 
-        if gpr_file.exists() and not force:
+        if is_cached and not force:
             if on_progress:
                 await on_progress(0.5, 1.0, f"Loading cached project {project_name}")
             try:
                 data = await self.execute_script_async(
-                    project_name, program_name, "analyze_binary.py"
+                    project_name, program_name, "analyze_binary.py", read_only=True
                 )
                 if data.get("status") == "success":
                     data["project_name"] = project_name
                     data["project_dir"] = str(project_dir)
                     data["program_id"] = program_id
                     data["cached"] = True
+                    data["shared"] = self.is_shared_mode
+                    if shared_url:
+                        data["ghidra_server_url"] = shared_url
                     self._save_program_metadata(project_name, program_name, data)
                     if on_progress:
                         await on_progress(1.0, 1.0, "Loaded cached program metadata")
@@ -855,11 +1020,17 @@ class GhidraBridge:
             args.extend(["-analysisTimeoutPerFile", "300"])
             args.extend(["-max-cpu", "4"])
         args.extend(["-postScript", "analyze_binary.py"])
-        if gpr_file.exists():
+        if force or (not self.is_shared_mode and gpr_file.exists()):
             args.append("-overwrite")
 
         rc, stdout, stderr = await self._run_headless_async(
-            project_dir, project_name, args, timeout=timeout, program_id=program_id
+            project_dir,
+            project_name,
+            args,
+            timeout=timeout,
+            program_id=program_id,
+            read_only=False,
+            commit_message=self._format_commit_message(f"import {program_name}"),
         )
         if rc != 0 and "ERROR" in stderr:
             return {
@@ -874,6 +1045,9 @@ class GhidraBridge:
             data["project_dir"] = str(project_dir)
             data["program_id"] = make_program_id(project_name, program_name)
             data["cached"] = False
+            data["shared"] = self.is_shared_mode
+            if shared_url:
+                data["ghidra_server_url"] = shared_url
             if data.get("status") == "success":
                 self._save_program_metadata(project_name, program_name, data)
             if on_progress:
@@ -899,12 +1073,19 @@ class GhidraBridge:
         program_id = make_program_id(project_name, program_name)
         await self.activate_program_async(program_id)
         args = self._build_script_args(program_name, script_name, script_args, read_only)
+        commit_msg = (
+            None
+            if read_only
+            else self._format_commit_message(f"{script_name} on {program_name}")
+        )
         rc, stdout, stderr = await self._run_headless_async(
             self.projects_dir,
             project_name,
             args,
             timeout=timeout,
             program_id=program_id,
+            read_only=read_only,
+            commit_message=commit_msg,
         )
         return self._handle_script_result(rc, stdout, stderr)
 

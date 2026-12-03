@@ -292,6 +292,8 @@ class MCPStdioHttpProxy:
         auth_token: Optional[str] = None,
         ghidra_install: Optional[str] = None,
         ghidra_workspace: Optional[str] = None,
+        ghidra_server_url: Optional[str] = None,
+        ghidra_server_user: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self.mcp_url = mcp_url
@@ -306,6 +308,16 @@ class MCPStdioHttpProxy:
         self.ghidra_workspace = (
             ghidra_workspace.strip()
             if isinstance(ghidra_workspace, str) and ghidra_workspace.strip()
+            else None
+        )
+        self.ghidra_server_url = (
+            ghidra_server_url.strip()
+            if isinstance(ghidra_server_url, str) and ghidra_server_url.strip()
+            else None
+        )
+        self.ghidra_server_user = (
+            ghidra_server_user.strip()
+            if isinstance(ghidra_server_user, str) and ghidra_server_user.strip()
             else None
         )
         self._transport = transport
@@ -390,6 +402,14 @@ class MCPStdioHttpProxy:
         if self.ghidra_workspace:
             headers["X-Ghidra-Workspace"] = encode_mcp_header_value(
                 self.ghidra_workspace
+            )
+        if self.ghidra_server_url:
+            headers["X-Ghidra-Server-Url"] = encode_mcp_header_value(
+                self.ghidra_server_url
+            )
+        if self.ghidra_server_user:
+            headers["X-Ghidra-Server-User"] = encode_mcp_header_value(
+                self.ghidra_server_user
             )
 
         name_key = MCP_NAME_PARAM_BY_METHOD.get(method)
@@ -1032,6 +1052,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
     )
     proxy_ghidra_install: Optional[str] = None
     proxy_ghidra_workspace: Optional[str] = None
+    proxy_ghidra_server_url: Optional[str] = None
+    proxy_ghidra_server_user: Optional[str] = None
 
     if target_url:
         mcp_url = target_url
@@ -1041,6 +1063,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
         )
         proxy_ghidra_workspace = args.ghidra_workspace or (
             os.environ.get("GHIDRA_WORKSPACE") if forward_env_paths else None
+        )
+        proxy_ghidra_server_url = args.ghidra_server_url or (
+            os.environ.get("GHIDRA_SERVER_URL") if forward_env_paths else None
+        )
+        proxy_ghidra_server_user = args.ghidra_server_user or (
+            os.environ.get("GHIDRA_SERVER_USER") if forward_env_paths else None
         )
     else:
         env_port_raw = os.environ.get("GHIDRA_MCP_PORT")
@@ -1056,6 +1084,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
             extra_env["GHIDRA_INSTALL"] = args.ghidra_install
         if args.ghidra_workspace:
             extra_env["GHIDRA_WORKSPACE"] = args.ghidra_workspace
+        if args.ghidra_server_url:
+            extra_env["GHIDRA_SERVER_URL"] = args.ghidra_server_url
+        if args.ghidra_server_user:
+            extra_env["GHIDRA_SERVER_USER"] = args.ghidra_server_user
+        if args.ghidra_server_keystore:
+            extra_env["GHIDRA_SERVER_KEYSTORE"] = args.ghidra_server_keystore
 
         managed = ManagedHTTPServer(
             host=args.host,
@@ -1085,6 +1119,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
             auth_token=args.auth_token or os.environ.get("GHIDRA_MCP_BEARER_TOKEN"),
             ghidra_install=proxy_ghidra_install,
             ghidra_workspace=proxy_ghidra_workspace,
+            ghidra_server_url=proxy_ghidra_server_url,
+            ghidra_server_user=proxy_ghidra_server_user,
         ) as proxy:
             await run_stdio_loop(proxy, stop_event=stop_event)
     finally:
@@ -1168,11 +1204,35 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--ghidra-server-url",
+        default=None,
+        help=(
+            "Ghidra Server shared repository URL ('ghidra://host[:port]/repo[/folder]'); "
+            "in --url mode sends X-Ghidra-Server-Url (requires server.py --allow-client-paths)"
+        ),
+    )
+    parser.add_argument(
+        "--ghidra-server-user",
+        default=None,
+        help=(
+            "Ghidra Server userID for -connect <userID>; in --url mode sends "
+            "X-Ghidra-Server-User (requires server.py --allow-client-paths)"
+        ),
+    )
+    parser.add_argument(
+        "--ghidra-server-keystore",
+        default=None,
+        help=(
+            "Path to passwordless PKI keystore or PEM SSH private key for managed server.py "
+            "(sets GHIDRA_SERVER_KEYSTORE in child env)"
+        ),
+    )
+    parser.add_argument(
         "--forward-env-paths",
         action="store_true",
         help=(
-            "In --url mode, forward GHIDRA_INSTALL and GHIDRA_WORKSPACE env vars as "
-            "X-Ghidra-Install / X-Ghidra-Workspace headers (requires server.py --allow-client-paths)"
+            "In --url mode, forward GHIDRA_INSTALL, GHIDRA_WORKSPACE, GHIDRA_SERVER_URL, "
+            "and GHIDRA_SERVER_USER env vars as X-Ghidra-* headers (requires server.py --allow-client-paths)"
         ),
     )
     args = parser.parse_args()
