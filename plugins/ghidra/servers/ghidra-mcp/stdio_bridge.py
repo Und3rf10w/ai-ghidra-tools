@@ -290,12 +290,24 @@ class MCPStdioHttpProxy:
         health_url: Optional[str] = None,
         request_timeout: float = 600.0,
         auth_token: Optional[str] = None,
+        ghidra_install: Optional[str] = None,
+        ghidra_workspace: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self.mcp_url = mcp_url
         self.health_url = health_url or derive_health_url(mcp_url)
         self.request_timeout = request_timeout
         self.auth_token = auth_token
+        self.ghidra_install = (
+            ghidra_install.strip()
+            if isinstance(ghidra_install, str) and ghidra_install.strip()
+            else None
+        )
+        self.ghidra_workspace = (
+            ghidra_workspace.strip()
+            if isinstance(ghidra_workspace, str) and ghidra_workspace.strip()
+            else None
+        )
         self._transport = transport
 
         self.client_capabilities: Dict[str, Any] = {}
@@ -373,6 +385,12 @@ class MCPStdioHttpProxy:
         }
         if self.auth_token:
             headers["Authorization"] = f"Bearer {self.auth_token}"
+        if self.ghidra_install:
+            headers["X-Ghidra-Install"] = encode_mcp_header_value(self.ghidra_install)
+        if self.ghidra_workspace:
+            headers["X-Ghidra-Workspace"] = encode_mcp_header_value(
+                self.ghidra_workspace
+            )
 
         name_key = MCP_NAME_PARAM_BY_METHOD.get(method)
         if name_key is not None:
@@ -1008,9 +1026,22 @@ async def _run_cli(args: argparse.Namespace) -> int:
     managed: Optional[ManagedHTTPServer] = None
     target_url = args.url or os.environ.get("GHIDRA_MCP_BRIDGE_URL")
 
+    forward_env_paths = bool(args.forward_env_paths) or (
+        os.environ.get("GHIDRA_MCP_FORWARD_CLIENT_PATHS", "false").lower()
+        in ("1", "true", "yes")
+    )
+    proxy_ghidra_install: Optional[str] = None
+    proxy_ghidra_workspace: Optional[str] = None
+
     if target_url:
         mcp_url = target_url
         health_url = derive_health_url(mcp_url)
+        proxy_ghidra_install = args.ghidra_install or (
+            os.environ.get("GHIDRA_INSTALL") if forward_env_paths else None
+        )
+        proxy_ghidra_workspace = args.ghidra_workspace or (
+            os.environ.get("GHIDRA_WORKSPACE") if forward_env_paths else None
+        )
     else:
         env_port_raw = os.environ.get("GHIDRA_MCP_PORT")
         preferred_port: Optional[int] = 8765
@@ -1020,6 +1051,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
             except ValueError:
                 preferred_port = 8765
 
+        extra_env: Dict[str, str] = {}
+        if args.ghidra_install:
+            extra_env["GHIDRA_INSTALL"] = args.ghidra_install
+        if args.ghidra_workspace:
+            extra_env["GHIDRA_WORKSPACE"] = args.ghidra_workspace
+
         managed = ManagedHTTPServer(
             host=args.host,
             port=args.port,
@@ -1028,6 +1065,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             server_script=Path(args.server_script) if args.server_script else None,
             log_level=args.log_level,
             startup_timeout=args.startup_timeout,
+            extra_env=extra_env or None,
         )
         atexit.register(managed.stop)
         try:
@@ -1045,6 +1083,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
             health_url=health_url,
             request_timeout=args.request_timeout,
             auth_token=args.auth_token or os.environ.get("GHIDRA_MCP_BEARER_TOKEN"),
+            ghidra_install=proxy_ghidra_install,
+            ghidra_workspace=proxy_ghidra_workspace,
         ) as proxy:
             await run_stdio_loop(proxy, stop_event=stop_event)
     finally:
@@ -1110,6 +1150,30 @@ def main() -> None:
         "--auth-token",
         default=None,
         help="Optional Bearer token when attaching to an authenticated HTTP server",
+    )
+    parser.add_argument(
+        "--ghidra-install",
+        default=None,
+        help=(
+            "Override Ghidra installation directory (in --url mode sends X-Ghidra-Install "
+            "header; requires server.py --allow-client-paths)"
+        ),
+    )
+    parser.add_argument(
+        "--ghidra-workspace",
+        default=None,
+        help=(
+            "Override Ghidra workspace directory (in --url mode sends X-Ghidra-Workspace "
+            "header; requires server.py --allow-client-paths)"
+        ),
+    )
+    parser.add_argument(
+        "--forward-env-paths",
+        action="store_true",
+        help=(
+            "In --url mode, forward GHIDRA_INSTALL and GHIDRA_WORKSPACE env vars as "
+            "X-Ghidra-Install / X-Ghidra-Workspace headers (requires server.py --allow-client-paths)"
+        ),
     )
     args = parser.parse_args()
     raise SystemExit(asyncio.run(_run_cli(args)))

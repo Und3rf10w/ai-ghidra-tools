@@ -16,6 +16,18 @@
     "binary-analysis"
   ],
   "userConfig": {
+    "ghidra_install": {
+      "type": "string",
+      "title": "Ghidra installation directory",
+      "description": "Path to the Ghidra installation directory containing support/analyzeHeadless[.bat]. Leave empty to use GHIDRA_INSTALL or the built-in default.",
+      "default": ""
+    },
+    "prefer_env_ghidra_install": {
+      "type": "boolean",
+      "title": "Prefer GHIDRA_INSTALL env var over userConfig",
+      "description": "When true (default), a non-empty GHIDRA_INSTALL environment variable takes precedence over ghidra_install in userConfig/plugin config. Set to false to make userConfig authoritative.",
+      "default": true
+    },
     "jvm_max_heap": {
       "type": "string",
       "title": "Ghidra JVM max heap (-Xmx)",

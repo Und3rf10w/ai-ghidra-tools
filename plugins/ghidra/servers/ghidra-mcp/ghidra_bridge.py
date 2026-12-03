@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from weakref import WeakKeyDictionary
 
-from config import normalize_jvm_max_heap, parse_bool_option, parse_positive_int
+from config import (
+    DEFAULT_GHIDRA_INSTALL,
+    normalize_jvm_max_heap,
+    parse_bool_option,
+    parse_positive_int,
+    resolve_ghidra_install,
+)
 
 
 class GhidraError(Exception):
@@ -93,10 +99,20 @@ class GhidraBridge:
         close_programs_on_switch: Optional[bool] = None,
         max_open_programs: Optional[int] = None,
     ):
-        ghidra_install = ghidra_install or os.environ.get(
-            "GHIDRA_INSTALL",
-            os.path.expanduser("~/work/reverse/ghidra_12.0.2_PUBLIC"),
-        )
+        if ghidra_install is None or not str(ghidra_install).strip():
+            prefer_env = parse_bool_option(
+                os.environ.get("GHIDRA_MCP_PREFER_ENV_GHIDRA_INSTALL")
+                or os.environ.get("CLAUDE_PLUGIN_OPTION_PREFER_ENV_GHIDRA_INSTALL"),
+                default=True,
+            )
+            ghidra_install = (
+                resolve_ghidra_install(
+                    env_value=os.environ.get("GHIDRA_INSTALL"),
+                    config_value=os.environ.get("CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL"),
+                    prefer_env=prefer_env,
+                )
+                or os.path.expanduser(DEFAULT_GHIDRA_INSTALL)
+            )
         self.ghidra_path = Path(ghidra_install).expanduser()
 
         workspace = workspace or os.environ.get(

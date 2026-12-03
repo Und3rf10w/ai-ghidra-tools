@@ -192,6 +192,39 @@ def load_plugin_config_options(
 
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+DEFAULT_GHIDRA_INSTALL = "~/work/reverse/ghidra_12.0.2_PUBLIC"
+
+
+def resolve_ghidra_install(
+    *,
+    env_value: Optional[str] = None,
+    config_value: Optional[str] = None,
+    prefer_env: bool = True,
+) -> Optional[str]:
+    """
+    Resolve the configured Ghidra installation directory from environment and
+    plugin userConfig values according to `prefer_env`.
+
+    - When `prefer_env` is True (default): non-empty `env_value` (`GHIDRA_INSTALL`)
+      takes precedence over `config_value` (`CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL`
+      or plugin config `ghidra_install`).
+    - When `prefer_env` is False: non-empty `config_value` takes precedence over
+      `env_value`, falling back to `env_value` when `config_value` is empty.
+    - Returns None when neither source provides a non-empty value.
+    """
+    env_clean = (
+        env_value.strip()
+        if isinstance(env_value, str) and env_value.strip()
+        else None
+    )
+    cfg_clean = (
+        config_value.strip()
+        if isinstance(config_value, str) and config_value.strip()
+        else None
+    )
+    if prefer_env:
+        return env_clean or cfg_clean
+    return cfg_clean or env_clean
 
 
 def resolve_data_dir(raw: Optional[Union[str, Path]] = None) -> Path:
@@ -285,6 +318,7 @@ class ServerConfig:
 
     # Ghidra paths & JVM/program resource management
     ghidra_install: Optional[str] = None
+    prefer_env_ghidra_install: bool = True
     ghidra_workspace: Optional[str] = None
     jvm_max_heap: str = "4G"
     close_programs_on_switch: bool = True
@@ -307,6 +341,7 @@ class ServerConfig:
     max_webhooks_per_event: int = 32
     sse_keepalive_seconds: float = 15.0
     allow_insecure_local_webhooks: bool = False
+    allow_client_paths: bool = False
 
     # Optional repository metadata for Server Card
     website_url: str = "https://github.com/und3rf10w/ai-ghidra-tools"
@@ -314,6 +349,11 @@ class ServerConfig:
     repository_source: str = "github"
 
     def __post_init__(self) -> None:
+        if isinstance(self.ghidra_install, str):
+            self.ghidra_install = self.ghidra_install.strip() or None
+        self.prefer_env_ghidra_install = parse_bool_option(
+            self.prefer_env_ghidra_install, default=True
+        )
         self.jvm_max_heap = normalize_jvm_max_heap(self.jvm_max_heap, default="4G")
         self.close_programs_on_switch = parse_bool_option(
             self.close_programs_on_switch, default=True
@@ -328,6 +368,11 @@ class ServerConfig:
         self.dump_char_threshold = parse_positive_int(
             self.dump_char_threshold, default=4096, name="dump_char_threshold"
         )
+
+    @property
+    def resolved_ghidra_install(self) -> Path:
+        raw = self.ghidra_install or DEFAULT_GHIDRA_INSTALL
+        return Path(raw).expanduser()
 
     @property
     def resolved_data_dir(self) -> Path:
@@ -400,6 +445,7 @@ class ServerConfig:
         plugin_root: Optional[Path] = None,
         config_file: Optional[Path] = None,
         include_user_settings: bool = True,
+        prefer_env_ghidra_install: Optional[bool] = None,
     ) -> "ServerConfig":
         resolved_root = (
             Path(plugin_root).expanduser().resolve()
@@ -416,6 +462,36 @@ class ServerConfig:
             resolved_root,
             config_file=resolved_cfg_file,
             include_user_settings=include_user_settings,
+        )
+
+        # Ghidra install path precedence:
+        #   prefer_env_ghidra_install=True (default):
+        #     GHIDRA_INSTALL > CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL / plugin_opts["ghidra_install"]
+        #   prefer_env_ghidra_install=False:
+        #     CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL / plugin_opts["ghidra_install"] > GHIDRA_INSTALL
+        if prefer_env_ghidra_install is not None:
+            resolved_prefer_env_ghidra = bool(prefer_env_ghidra_install)
+        else:
+            prefer_env_raw: Any = _first_env(
+                "GHIDRA_MCP_PREFER_ENV_GHIDRA_INSTALL",
+                "CLAUDE_PLUGIN_OPTION_PREFER_ENV_GHIDRA_INSTALL",
+            )
+            if prefer_env_raw is None:
+                prefer_env_raw = plugin_opts.get("prefer_env_ghidra_install")
+            resolved_prefer_env_ghidra = parse_bool_option(
+                prefer_env_raw, default=True
+            )
+
+        env_ghidra_install = _first_env("GHIDRA_INSTALL")
+        config_ghidra_install = _first_env("CLAUDE_PLUGIN_OPTION_GHIDRA_INSTALL")
+        if config_ghidra_install is None:
+            cfg_install = plugin_opts.get("ghidra_install")
+            if isinstance(cfg_install, str) and cfg_install.strip():
+                config_ghidra_install = cfg_install.strip()
+        ghidra_install = resolve_ghidra_install(
+            env_value=env_ghidra_install,
+            config_value=config_ghidra_install,
+            prefer_env=resolved_prefer_env_ghidra,
         )
 
         jvm_heap_raw = _first_env(
@@ -510,7 +586,8 @@ class ServerConfig:
                 in ("1", "true", "yes")
             ),
             state_secret=state_secret,
-            ghidra_install=os.environ.get("GHIDRA_INSTALL"),
+            ghidra_install=ghidra_install,
+            prefer_env_ghidra_install=resolved_prefer_env_ghidra,
             ghidra_workspace=os.environ.get("GHIDRA_WORKSPACE"),
             jvm_max_heap=jvm_max_heap,
             close_programs_on_switch=close_programs_on_switch,
@@ -522,5 +599,8 @@ class ServerConfig:
             allow_insecure_local_webhooks=(
                 os.environ.get("GHIDRA_MCP_ALLOW_LOCAL_WEBHOOKS", "false").lower()
                 in ("1", "true", "yes")
+            ),
+            allow_client_paths=parse_bool_option(
+                os.environ.get("GHIDRA_MCP_ALLOW_CLIENT_PATHS"), default=False
             ),
         )

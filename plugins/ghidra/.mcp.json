@@ -5,7 +5,10 @@
       "command": "python",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/servers/ghidra-mcp/stdio_bridge.py"
-      ]
+      ],
+      "env": {
+        "GHIDRA_INSTALL": "${GHIDRA_INSTALL}"
+      }
     }
   }
 }

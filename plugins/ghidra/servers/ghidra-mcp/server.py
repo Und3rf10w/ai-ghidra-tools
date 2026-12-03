@@ -25,10 +25,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+import ipaddress
 import json
 import sys
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Optional, Tuple
 
 # Ensure sibling modules resolve when executed directly as `python server.py`
 _SERVER_DIR = str(Path(__file__).resolve().parent)
@@ -66,12 +68,14 @@ from config import (
 from events import EventBus
 from ghidra_bridge import GhidraBridge
 from protocol import (
+    INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     MCPProtocolError,
     RequestContext,
     complete_result,
+    decode_mcp_header_value,
     jsonrpc_notification,
     jsonrpc_success,
     paginate_items,
@@ -107,6 +111,22 @@ SERVER_INSTRUCTIONS = (
 )
 
 
+CLIENT_HEADER_GHIDRA_INSTALL = "x-ghidra-install"
+CLIENT_HEADER_GHIDRA_WORKSPACE = "x-ghidra-workspace"
+
+
+def _is_loopback_peer(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    h = host.strip().lower()
+    if h in ("localhost", "testclient"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 class GhidraMCPServer:
     """Stateless MCP 2026-07-28 application container."""
 
@@ -120,6 +140,10 @@ class GhidraMCPServer:
     ):
         self.config = config or ServerConfig.from_env()
         self._bridge: Optional[GhidraBridge] = bridge
+        self._bridge_pool: Dict[Tuple[Optional[str], Optional[str]], GhidraBridge] = {}
+        self._bridge_override: ContextVar[
+            Optional[Tuple[Optional[str], Optional[str]]]
+        ] = ContextVar("ghidra_mcp_bridge_override", default=None)
         self._stream_max_duration_s = stream_max_duration_s
 
         self.auth = OAuthResourceServer(self.config)
@@ -143,17 +167,81 @@ class GhidraMCPServer:
         )
         self.server_info = server_info_dict(website_url=self.config.website_url)
 
+    def _new_bridge(
+        self,
+        ghidra_install: Optional[str],
+        ghidra_workspace: Optional[str],
+    ) -> GhidraBridge:
+        return GhidraBridge(
+            ghidra_install=ghidra_install,
+            workspace=ghidra_workspace,
+            require_install=False,
+            max_memory=self.config.jvm_max_heap,
+            close_programs_on_switch=self.config.close_programs_on_switch,
+            max_open_programs=self.config.max_open_programs,
+        )
+
     def get_bridge(self) -> GhidraBridge:
+        override = self._bridge_override.get()
+        if override is not None:
+            ov_install, ov_workspace = override
+            eff_install = ov_install or self.config.ghidra_install
+            eff_workspace = ov_workspace or self.config.ghidra_workspace
+            key = (eff_install, eff_workspace)
+            pooled = self._bridge_pool.get(key)
+            if pooled is None:
+                pooled = self._new_bridge(eff_install, eff_workspace)
+                self._bridge_pool[key] = pooled
+            return pooled
+
         if self._bridge is None:
-            self._bridge = GhidraBridge(
-                ghidra_install=self.config.ghidra_install,
-                workspace=self.config.ghidra_workspace,
-                require_install=False,
-                max_memory=self.config.jvm_max_heap,
-                close_programs_on_switch=self.config.close_programs_on_switch,
-                max_open_programs=self.config.max_open_programs,
+            self._bridge = self._new_bridge(
+                self.config.ghidra_install, self.config.ghidra_workspace
             )
         return self._bridge
+
+    def _resolve_client_path_override(
+        self, request: Request, headers_lower: Dict[str, str]
+    ) -> Optional[Tuple[Optional[str], Optional[str]]]:
+        raw_install = headers_lower.get(CLIENT_HEADER_GHIDRA_INSTALL)
+        raw_workspace = headers_lower.get(CLIENT_HEADER_GHIDRA_WORKSPACE)
+        if raw_install is None and raw_workspace is None:
+            return None
+
+        if not self.config.allow_client_paths:
+            raise MCPProtocolError(
+                INVALID_PARAMS,
+                (
+                    "Client-supplied X-Ghidra-Install / X-Ghidra-Workspace headers are "
+                    "disabled on this server. Start server.py with --allow-client-paths "
+                    "(or GHIDRA_MCP_ALLOW_CLIENT_PATHS=true) for opt-in local loopback overrides."
+                ),
+                http_status=403,
+            )
+
+        peer_host = request.client.host if request.client is not None else None
+        if not _is_loopback_peer(peer_host):
+            raise MCPProtocolError(
+                INVALID_PARAMS,
+                "Client-supplied Ghidra path overrides are restricted to local loopback peers.",
+                http_status=403,
+            )
+
+        ov_install: Optional[str] = None
+        if raw_install is not None:
+            val = decode_mcp_header_value(raw_install).strip()
+            if val:
+                ov_install = val
+
+        ov_workspace: Optional[str] = None
+        if raw_workspace is not None:
+            val = decode_mcp_header_value(raw_workspace).strip()
+            if val:
+                ov_workspace = val
+
+        if ov_install is None and ov_workspace is None:
+            return None
+        return (ov_install, ov_workspace)
 
     async def _on_task_update(self, detailed_task: Dict[str, Any]) -> None:
         await self.subscriptions.notify_task_status(detailed_task)
@@ -327,8 +415,11 @@ class GhidraMCPServer:
                 yield
             finally:
                 await self.tasks.shutdown()
+                all_bridges = list(self._bridge_pool.values())
                 if self._bridge is not None:
-                    close_all = getattr(self._bridge, "close_all_programs_async", None)
+                    all_bridges.append(self._bridge)
+                for br in all_bridges:
+                    close_all = getattr(br, "close_all_programs_async", None)
                     if callable(close_all):
                         await close_all()
 
@@ -340,6 +431,10 @@ class GhidraMCPServer:
 
     async def _http_health(self, request: Request) -> Response:
         ghidra_status: Dict[str, Any] = {
+            "ghidraInstall": str(self.config.resolved_ghidra_install),
+            "preferEnvGhidraInstall": self.config.prefer_env_ghidra_install,
+            "allowClientPaths": self.config.allow_client_paths,
+            "bridgePoolSize": len(self._bridge_pool),
             "jvmMaxHeap": self.config.jvm_max_heap,
             "jvmHeapArg": self.config.jvm_heap_arg,
             "closeProgramsOnSwitch": self.config.close_programs_on_switch,
@@ -516,6 +611,15 @@ class GhidraMCPServer:
         if ctx.request_id is None:
             return Response(status_code=202)
 
+        # 8b. Opt-in local loopback per-request Ghidra install/workspace overrides
+        try:
+            bridge_override = self._resolve_client_path_override(request, headers_lower)
+        except MCPProtocolError as exc:
+            return JSONResponse(
+                exc.to_jsonrpc_response(ctx.request_id),
+                status_code=exc.http_status,
+            )
+
         # 9. Long-lived SSE endpoints: subscriptions/listen & events/stream
         if ctx.method == "subscriptions/listen":
             try:
@@ -589,7 +693,9 @@ class GhidraMCPServer:
         )
         if wants_request_sse:
             return StreamingResponse(
-                self._stream_single_request(ctx, request),
+                self._stream_single_request(
+                    ctx, request, bridge_override=bridge_override
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -598,6 +704,7 @@ class GhidraMCPServer:
             )
 
         # 11. Standard single JSON-RPC response
+        token = self._bridge_override.set(bridge_override)
         try:
             result = await self.dispatch_rpc(ctx)
             return JSONResponse(jsonrpc_success(ctx.request_id, result), status_code=200)
@@ -606,9 +713,15 @@ class GhidraMCPServer:
                 exc.to_jsonrpc_response(ctx.request_id),
                 status_code=exc.http_status,
             )
+        finally:
+            self._bridge_override.reset(token)
 
     async def _stream_single_request(
-        self, ctx: RequestContext, request: Request
+        self,
+        ctx: RequestContext,
+        request: Request,
+        *,
+        bridge_override: Optional[Tuple[Optional[str], Optional[str]]] = None,
     ) -> AsyncIterator[str]:
         """
         Stream request-scoped notifications (notifications/progress,
@@ -643,6 +756,7 @@ class GhidraMCPServer:
             )
 
         async def _worker() -> None:
+            token = self._bridge_override.set(bridge_override)
             try:
                 result = await self.dispatch_rpc(
                     ctx, emit_progress=emit_progress, emit_log=emit_log
@@ -659,6 +773,7 @@ class GhidraMCPServer:
                     )
                 )
             finally:
+                self._bridge_override.reset(token)
                 await queue.put(None)
 
         worker_task = asyncio.create_task(_worker())
@@ -729,6 +844,23 @@ def main() -> None:
         help="Path to JSON plugin config file (overrides plugin config.local.json)",
     )
     parser.add_argument(
+        "--ghidra-install",
+        default=None,
+        help="Path to Ghidra installation directory containing support/analyzeHeadless[.bat]",
+    )
+    parser.add_argument(
+        "--prefer-env-ghidra-install",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Prefer GHIDRA_INSTALL env var over userConfig ghidra_install (default: true)",
+    )
+    parser.add_argument(
+        "--allow-client-paths",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow local loopback clients to override Ghidra install/workspace via X-Ghidra-Install / X-Ghidra-Workspace headers (opt-in, default: false)",
+    )
+    parser.add_argument(
         "--jvm-max-heap",
         "--max-memory",
         dest="jvm_max_heap",
@@ -773,7 +905,8 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = ServerConfig.from_env(
-        config_file=Path(args.config).expanduser() if args.config else None
+        config_file=Path(args.config).expanduser() if args.config else None,
+        prefer_env_ghidra_install=args.prefer_env_ghidra_install,
     )
     if args.host:
         cfg.host = args.host
@@ -783,6 +916,10 @@ def main() -> None:
         cfg.auth_mode = args.auth_mode
     if args.dev_oauth_metadata:
         cfg.enable_dev_oauth_metadata = True
+    if args.ghidra_install is not None:
+        cfg.ghidra_install = args.ghidra_install.strip() or None
+    if args.allow_client_paths is not None:
+        cfg.allow_client_paths = bool(args.allow_client_paths)
     if args.jvm_max_heap is not None:
         cfg.jvm_max_heap = normalize_jvm_max_heap(args.jvm_max_heap)
     if args.close_programs_on_switch is not None:
